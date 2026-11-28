@@ -11,6 +11,7 @@ Newest first. Releases are tags (`vX.Y.Z`).
 - **A live card** on the right like the network panels': name, state and uptime; image:tag · stack · restarts; why it's in trouble; big CPU and memory figures (with the limit) and the port; an area chart of the last two minutes; the last four log lines in level colours; the actions with their keys. A folded stack shows its containers and figures.
 - New keys: `]t` / `[t` next / previous problem, `za` / `zR` / `zM`, `Space o p` opens the selected container's port in the browser (`xdg-open http://localhost:<port>`).
 - The history behind the charts stays while Vyom runs (two minutes a container): a reopened panel shows what was sampled, with a mark where the panel was closed; reading still happens only while it shows.
+- A crash-looping container's card offers Restart and Stop (not Start).
 - Search: every word, in any order and any case, over the name, the image and the stack; the empty list names the search.
 - Tests: the fake Engine API answers inspect (exit codes, OOM kills, health-check logs, restart counts, memory limits), keeps a crash loop's deaths in its events, and has the redesign's scenarios (`mockup`, `healthy`, `forty`) and new commands (`oom`, `crash`, `sick`, `heal`); `tests/test_model.py` tests the states, reasons, order, folding and the strip.
 

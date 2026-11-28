@@ -248,6 +248,7 @@ class Plugin(Base):
         self.want = None          # the item (its key) to select again after the list is rebuilt
         self.want_index = 0       # where it was (a removed one's neighbour is selected instead)
         self.page_h = 0           # the list's height on screen (what fits before stacks fold)
+        self.panel_h = 650        # the panel's height (read on the main loop: search() runs in a thread)
         self.cards = collections.OrderedDict()   # (ID, running) -> LiveCard (the last few)
         self.row_cache = collections.OrderedDict()   # a row's skeleton -> its widgets (reused by a rebuild)
         self.stack_card = None
@@ -263,6 +264,10 @@ class Plugin(Base):
     # ------------------------------------------------------------ lifecycle
     def opened(self, args):
         super().opened(args)
+        try:
+            self.panel_h = self.panel.sizes()[1]
+        except (AttributeError, TypeError, IndexError):
+            pass
         self.colors = {"red": theme_hex("red", "#ff9389"), "yellow": theme_hex("yellow", "#f3d47f"),
                        "green": theme_hex("green", "#8ee2a6"), "dim": theme_hex("gray", "#80838a"),
                        "sub0": theme_hex("sub0", "#b3b5ba"), "sub1": theme_hex("sub1", "#cdcfd3")}
@@ -474,12 +479,7 @@ class Plugin(Base):
         """The list's height (px): what fits before stacks fold into pills."""
         if self.page_h > 100:
             return self.page_h - 6
-        h = 650
-        try:
-            h = self.panel.sizes()[1]
-        except (AttributeError, TypeError, IndexError):
-            pass
-        return h - 62 - 40 - 92 - 6
+        return self.panel_h - 62 - 40 - 92 - 6     # before the list has a height: the panel's, less its bars
 
     def infos(self, conts):
         out = []

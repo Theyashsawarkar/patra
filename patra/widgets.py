@@ -536,7 +536,7 @@ class LiveCard:
         self.logs_box = box(*self.logs, vertical=True, cls="patra-logs")
         self.logs_set = None
         c = info.c
-        if self.running:
+        if self.running or info.c.get("State") == "restarting":     # a crash loop: restart or stop it
             btns = [("Restart", lambda: plugin.do(self.c, "restart"), "primary", "", "R"),
                     ("Logs", lambda: plugin.logs(self.c), "", "", "⏎"),
                     ("Shell", lambda: plugin.shell(self.c), "", "", "o"),
