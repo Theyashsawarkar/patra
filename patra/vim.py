@@ -20,13 +20,18 @@ def moved(seq, to):
 
 
 NORMAL = [
-    B("<CR>", "logs", "Follow the selected container's logs in a terminal"),
+    B("<CR>", "logs", "Follow the selected container's logs in a terminal (on a folded stack: open it)"),
     B("o", "shell", "Open a shell in the selected container"),
     B("x", "toggle", "Stop the selected container, or start a stopped one"),
     B("R", "restart", "Restart the selected container"),
     B("dd", "remove", "Remove the selected stopped container (y confirms)"),
     B("yy", "copy:name", "Copy the container's name"),
     B("r", "refresh", "Reload the list now"),
+    B("]t", "problem:1", "Jump to the next container that needs you"),
+    B("[t", "problem:-1", "Jump to the previous container that needs you"),
+    B("za", "fold:toggle", "Toggle the selected stack's fold (open a folded one, fold an open one)"),
+    B("zR", "fold:open", "Open every stack (the list then scrolls)"),
+    B("zM", "fold:close", "Fold every stack into pills"),
     # The old Ctrl keys: harmless, so they stay (Ctrl+L and Ctrl+Backspace moved).
     B("<C-r>", "restart", "", mode="any", hidden=True),
     B("<C-s>", "shell", "", mode="any", hidden=True),
@@ -41,6 +46,7 @@ LEADER = [
     B(" cl", "logs", "Follow the selected container's logs in a terminal"),
     B(" ch", "shell", "Open a shell in the selected container"),
     B(" ot", "shell", "Open a shell in the selected container, in a terminal"),
+    B(" op", "port", "Open the selected container's port in the browser (localhost)"),
     B(" yy", "copy:name", "Copy the container's name"),
     B(" yi", "copy:id", "Copy the container's ID"),
     B(" yp", "copy:ports", "Copy the container's ports"),

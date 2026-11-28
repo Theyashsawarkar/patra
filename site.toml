@@ -2,7 +2,7 @@
 name = "patra"
 sanskrit = "पात्र"
 meaning = "vessel"
-tagline = "Docker containers: grouped by compose project, live CPU and memory, logs in the preview; restart, stop, start, shell, logs."
+tagline = "Docker containers, triage first: what needs you and why, stacks that fold, a live card; restart, stop, start, shell, logs."
 color = "blue"
 kind = "a Vyom tool"
 logo = "assets/logo.svg"

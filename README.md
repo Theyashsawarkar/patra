@@ -16,7 +16,7 @@
 <!-- /identity -->
 
 <p align="center">
-  <b>Docker containers: grouped by compose project, live CPU and memory, logs in the preview; restart, stop, start, shell, logs.</b><br>
+  <b>Docker containers, triage first: what needs you and why, stacks that fold, a live card; restart, stop, start, shell, logs.</b><br>
   Docker containers. A tool for <a href="https://github.com/Theyashsawarkar/vyom">Vyom</a>, keyboard-driven panels for Wayland.
 </p>
 
@@ -32,7 +32,7 @@
 <!-- No screenshot: docker shows personal data (your own containers). -->
 
 <p align="center">
-  <img alt="patra: containers grouped by compose project with live CPU and memory, and the picked one's details with Restart, Stop and Shell" src="assets/screenshots/patra.webp" width="100%">
+  <img alt="patra: a strip of four tiles (3 need you, 5 running, 3 stopped, total CPU and memory), the three containers that need you with why, the stacks with trouble opened, the rest folded into pills, and the unhealthy one's live card with its chart, logs and actions" src="assets/screenshots/patra.webp" width="100%">
 </p>
 <p align="center"><sub>Screenshots use made-up demo containers.</sub></p>
 
@@ -53,15 +53,16 @@ patra is docker containers for [Vyom](https://github.com/Theyashsawarkar/vyom): 
 
 ## Features
 
-- **A summary at the top**: how many containers run, how many are unhealthy (red) and how many are stopped.
-- Every container, **grouped by compose project**, each project with a note ("needs you", "all running", "stopped"); **the ones that need you come first**: unhealthy, restarting or failed, in red, with "restarted 3× in 10 min" when Docker's events say so.
-- **Live CPU and memory sparklines** on every running container (the last readings, kept while Vyom runs, so a reopened panel shows them at once), with the current numbers, updated in place: a refresh changes only the figures that changed, nothing flickers or moves. Docker is read through its socket (the Engine API) in Vyom's process, not by running `docker`, and only while the panel is open and on screen.
-- The preview shows the image and ports, and the **last log lines in colour**: ERROR red, WARN yellow, INFO green, times dimmed.
-- Buttons with their keys: **Restart** (`R`), **Shell** (`o`), **Logs** (`Enter`), **Stop** in red (`x`; on a stopped one Start); **Remove** a stopped one with `dd`, which asks first (`y` removes).
-- **Vim keys** (Vyom 0.7): NORMAL and INSERT modes, counts, `Space` as the leader with a which-key strip, `?` for every key and `Space Space` for a palette of every action. Filter (`Space f`: running, stopped, the ones that need you) and sort (`Space s`: CPU, memory, name).
+- **Triage first.** A strip of four tiles says the state of everything: how many containers **need you** and in which stacks (red), how many run and in how many stacks, how many are stopped (strays without a stack apart), and the total CPU (with its own line) and memory against the machine's.
+- **Needs you** comes first, worst first: dead (exited with an error, killed), then crash-looping, then unhealthy, each with its stack and **why, in one line**: "exit 137 · out of memory (512M) · 6 min ago", "crash loop · 5× in 10 min · exit 1", "health check failing · 503 ×3"; the exit code or the restarts as a chip. The reasons come from Docker's inspect (exit code, OOMKilled, health-check log, restart count), asked only for the few containers that need it, and cached.
+- **Stacks** (compose projects) with trouble come next, opened: a header with a dot per container in its state's colour, "2 of 4 OK" and the stack's CPU and memory; each row with its state and uptime, its first port, a live CPU line and figure, and memory against the container's limit. Stopped members of an open stack are one quiet line.
+- **Healthy and stopped stacks fold into pills**, two to a line ("edge ●● 2/2 0.7% 65M", "no stack ●●● 3 stopped"), and when even the stacks with trouble don't fit they fold too, so the problems never scroll away: 40 containers in 9 stacks fit on one screen. `za` opens or folds one, `zR` opens all (the list then scrolls), `zM` folds all.
+- **A live card** on the right, like the network panels': name, state and uptime; image:tag · stack · restarts; what's wrong in a sentence ("GET /healthz → 503, the last 3 checks"); big CPU and memory figures (with the limit) and the port; an area chart of the last two minutes; the last log lines in colour (ERROR red, WARN yellow, INFO green); the actions with their keys: **Restart** (`R`), **Logs** (`Enter`), **Shell** (`o`), **Stop** / **Start** (`x`), **Remove** a stopped one with `dd`, which asks first (`y` removes).
+- `]t` / `[t` jump through the problems; `Space o p` opens the port in the browser.
+- Colour only where it means something: red broken, yellow restarting, green fine, grey stopped, peach a container that stands out (over 20% CPU).
+- Live and calm: read every 3 s **only while the panel shows** (nothing while it's closed or on another workspace), updated in place, so a refresh changes only the figures that changed. The charts keep what was sampled while Vyom runs, so a reopened panel shows its history at once (marked "while open" where the panel was closed). Docker is read through its socket (the Engine API) in Vyom's process, not by running `docker`; without access to the socket it runs the commands.
+- **Vim keys** (Vyom 0.7): NORMAL and INSERT modes, counts, `Space` as the leader with a which-key strip, `?` for every key and `Space Space` for a palette of every action. Search (`/`: every word, any order, any case; name, image and stack), filter (`Space f`: running, stopped, the ones that need you) and sort (`Space s`: CPU, memory, name) together.
 - Never wakes a stopped Docker daemon (it's often socket-activated): it says it's stopped instead.
-- Keyboard first: every action has a key, shown in the footer; the mouse works too.
-- Never freezes the panel: slow commands run in the background.
 
 ## Install
 
@@ -103,13 +104,18 @@ Vyom's vim keys work too: `?` and `Space ?` list every key, `Space Space` is the
 
 | Key | Action |
 |---|---|
-| `Enter` | Follow the selected container's logs in a terminal |
+| `Enter` | Follow the selected container's logs in a terminal (on a folded stack: open it) |
 | `o` | Open a shell in the selected container |
 | `x` | Stop the selected container, or start a stopped one |
 | `R` | Restart the selected container |
 | `d d` | Remove the selected stopped container (y confirms) |
 | `y y` | Copy the container's name |
 | `r` | Reload the list now |
+| `] t` | Jump to the next container that needs you |
+| `[ t` | Jump to the previous container that needs you |
+| `z a` | Toggle the selected stack's fold (open a folded one, fold an open one) |
+| `z R` | Open every stack (the list then scrolls) |
+| `z M` | Fold every stack into pills |
 
 **Leader (Space)**
 
@@ -120,6 +126,7 @@ Vyom's vim keys work too: `?` and `Space ?` list every key, `Space Space` is the
 | `Space c l` | Follow the selected container's logs in a terminal |
 | `Space c h` | Open a shell in the selected container |
 | `Space o t` | Open a shell in the selected container, in a terminal |
+| `Space o p` | Open the selected container's port in the browser (localhost) |
 | `Space y y` | Copy the container's name |
 | `Space y i` | Copy the container's ID |
 | `Space y p` | Copy the container's ports |

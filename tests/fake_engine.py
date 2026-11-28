@@ -1,12 +1,13 @@
 """A fake Docker Engine API on a private unix socket, for the tests and for
 trying patra without a real Docker daemon (made-up containers only).
 
-    python3 tests/fake_engine.py SOCKET [--scenario demo|many] [--ctl CTL]
+    python3 tests/fake_engine.py SOCKET [--scenario demo|many|mockup|healthy|forty] [--ctl CTL]
 
 Then DOCKER_HOST=unix://SOCKET points patra at it. CTL (default
 SOCKET.ctl) takes one line per connection and answers one JSON line:
 
-    die NAME | start NAME | stop NAME | add NAME [PROJECT]
+    die NAME [CODE] | start NAME | stop NAME | add NAME [PROJECT]
+    oom NAME (killed: out of memory) | crash NAME (a crash loop) | sick NAME | heal NAME (its health check)
     daemon-stop | daemon-start          (the socket goes away / comes back)
     counts                              (requests served, by kind, and since when)
     reset                               (counts back to zero)
@@ -55,24 +56,35 @@ def human(sec):
 
 class Container:
     def __init__(self, n, name, image, project="", cpu=5.0, mem=100, ports=(), health="", running=True,
-                 age=3600, code=0):
+                 age=3600, code=0, limit=0, oom=False, crash=False, restarts=0, ended=None, test="", logs=None):
         self.id = f"{n:04x}c0ffee{n:04x}" + "0" * 48
         self.name, self.image, self.project = name, image, project
         self.cpu, self.mem, self.ports, self.health = cpu, mem, list(ports), health
         self.running, self.code = running, code
+        self.limit = limit              # MB (0: none, the host's 16 GiB)
+        self.oom, self.crash, self.restart_count = oom, crash, restarts
+        self.test = test or ("curl -fsS http://localhost/healthz" if health else "")
+        self.lines = logs
         self.started = time.time() - age
-        self.finished = time.time() - age
+        self.finished = time.time() - (ended if ended is not None else age)
         self.created = int(time.time() - age - 600)
         self.usage = 0          # CPU ns used so far
         self.at = time.time()
 
     def tick(self, now):
         # a made-up, gently changing load
-        load = max(0.0, self.cpu * (1 + 0.5 * math.sin(now / 4 + len(self.name))))
+        load = max(0.0, self.cpu * (1 + 0.35 * math.sin(now / 4 + len(self.name)) + 0.15 * math.sin(now * 1.7 + self.created)))
         self.usage += int(load / 100 * (now - self.at) * 1e9)
         self.at = now
 
+    def state(self):
+        if self.crash:
+            return "restarting"
+        return "running" if self.running else "exited"
+
     def status(self, now):
+        if self.crash:
+            return f"Restarting ({self.code or 1}) {human((now - self.finished) % 125)} ago"
         if self.running:
             h = f" ({self.health})" if self.health else ""
             return f"Up {human(now - self.started)}{h}"
@@ -82,8 +94,29 @@ class Container:
         labels = {"com.docker.compose.project": self.project, "com.docker.compose.service": self.name} \
             if self.project else {}
         return {"Id": self.id, "Names": [f"/{self.name}"], "Image": self.image, "ImageID": "sha256:" + "f" * 64,
-                "Command": "/entrypoint.sh", "Created": self.created, "State": "running" if self.running else "exited",
+                "Command": "/entrypoint.sh", "Created": self.created, "State": self.state(),
                 "Status": self.status(now), "Ports": [dict(p) for p in self.ports], "Labels": labels}
+
+    def inspect(self, now):
+        iso = lambda t: time.strftime("%Y-%m-%dT%H:%M:%S.000000000Z", time.gmtime(t))
+        state = {"Status": self.state(), "Running": self.running and not self.crash, "Paused": False,
+                 "Restarting": self.crash, "OOMKilled": self.oom, "Dead": False, "Pid": 4242 if self.running else 0,
+                 "ExitCode": 0 if self.running and not self.crash else (self.code or (1 if self.crash else 0)),
+                 "Error": "", "StartedAt": iso(self.started), "FinishedAt": iso(self.finished) if not self.running
+                 or self.crash else "0001-01-01T00:00:00Z"}
+        hc = {}
+        if self.health:
+            bad = self.health == "unhealthy"
+            out = "curl: (22) The requested URL returned error: 503" if bad else ""
+            state["Health"] = {"Status": self.health, "FailingStreak": 3 if bad else 0,
+                               "Log": [{"Start": iso(now - 30 * k), "End": iso(now - 30 * k + 1),
+                                        "ExitCode": 1 if bad else 0, "Output": out} for k in (2, 1, 0)]}
+            hc = {"Test": ["CMD-SHELL", self.test], "Interval": 30000000000}
+        labels = {"com.docker.compose.project": self.project} if self.project else {}
+        return {"Id": self.id, "Name": "/" + self.name, "RestartCount": self.restart_count, "State": state,
+                "Config": {"Tty": False, "Image": self.image, "Labels": labels, **({"Healthcheck": hc} if hc else {})},
+                "HostConfig": {"Memory": self.limit * MB, "RestartPolicy": {"Name": "unless-stopped"}},
+                "NetworkSettings": {"Ports": {}}}
 
 
 def demo():
@@ -106,6 +139,81 @@ def many(n=40):
         out.append(Container(i + 1, f"svc-{i:02d}", f"example/svc:{i % 5}", f"stack{i // 10}", 1 + (i * 7) % 30,
                              30 + (i * 37) % 400, running=i % 5 != 4, age=3600 + i * 60))
     return out
+
+
+API_LOGS = [(-21, "WARN  pool 9/10 busy"), (-13, "ERROR /healthz 503 queue down"), (-3, "ERROR /healthz 503 queue down"),
+            (0, "INFO  GET /api/cart 200 12ms")]
+DB_LOGS = [(-30, "[Warning] Aborted connection 41 to db 'ghost'"), (-12, "[ERROR] InnoDB: cannot allocate 16777216 bytes"),
+           (-8, "[ERROR] mysqld got signal 9")]
+WORKER_LOGS = [(-9, "INFO  starting worker (concurrency 4)"), (-8, "ERROR QUEUE_URL is not set"),
+               (-8, "FATAL exiting with code 1")]
+
+
+def mockup(healthy=False):
+    """The redesign's demo set: shop, blog, edge and three strays; with
+    healthy=False, one OOM-killed, one crash-looping, one unhealthy."""
+    p = lambda pub, priv: {"IP": "0.0.0.0", "PrivatePort": priv, "PublicPort": pub, "Type": "tcp"}
+    q = lambda priv: {"PrivatePort": priv, "Type": "tcp"}
+    D, H = 86400, 3600
+    out = [Container(1, "shop-api", "shop/api:1.8.2", "shop", 29, 414, [p(8080, 80)],
+                     "healthy" if healthy else "unhealthy", age=720 if not healthy else 3 * D, limit=1024,
+                     logs=None if healthy else API_LOGS),
+           Container(2, "shop-worker", "shop/worker:1.8.2", "shop", 4, 120, age=3 * D, limit=512, code=1,
+                     crash=not healthy, restarts=0 if healthy else 5, logs=None if healthy else WORKER_LOGS),
+           Container(3, "shop-postgres", "postgres:16.4", "shop", 2.1, 229, [p(5432, 5432)], "healthy", age=3 * D,
+                     limit=2048),
+           Container(4, "shop-redis", "redis:7.4-alpine", "shop", 0.8, 19, [p(6379, 6379)], age=3 * D, limit=256),
+           Container(5, "blog-db", "mysql:8.4", "blog", 1.5, 300, [] if not healthy else [q(3306)],
+                     running=healthy, age=31 * 60 + 360 if not healthy else 2 * D, code=0 if healthy else 137,
+                     limit=512, oom=not healthy, restarts=0 if healthy else 1, ended=360,
+                     logs=None if healthy else DB_LOGS),
+           Container(6, "blog-web", "ghost:5.96", "blog", 3.4, 182, [p(2368, 2368)], age=2 * D, limit=1024),
+           Container(7, "traefik", "traefik:v3.1", "edge", 0.6, 41, [p(80, 80), p(443, 443), p(8081, 8080)],
+                     age=5 * D, limit=256),
+           Container(8, "mailpit", "axllent/mailpit:v1.20", "edge", 0.1, 24, [p(8025, 8025), p(1025, 1025)],
+                     "healthy", age=5 * D, limit=256),
+           Container(9, "grafana", "grafana/grafana:11.2", running=False, age=9 * D, ended=2 * D),
+           Container(10, "minio", "minio/minio:latest", running=False, age=9 * D, ended=4 * D),
+           Container(11, "portainer", "portainer/portainer-ce:2.21", running=False, age=12 * D, ended=9 * D)]
+    del H
+    return out
+
+
+def forty():
+    """Nine stacks and some strays, 40 containers (the redesign's second frame)."""
+    out = mockup()[:8]
+    tags = ["1.4.0", "2.3.1", "16.4", "7.4", "8.15", "v2.53"]
+    ups = [3 * 86400, 5 * 86400, 9 * 3600, 2 * 86400]
+    n = 20
+    for stack, names, img in (("payments", ["pay-gateway", "pay-ledger", "pay-webhooks", "pay-db", "pay-cache",
+                                            "pay-outbox"], "acme/pay"),
+                              ("search", ["es-node-1", "es-node-2", "es-node-3", "kibana", "search-indexer"],
+                               "elasticsearch"),
+                              ("analytics", ["clickhouse", "ingest", "dashboards", "jobs-runner"], "clickhouse"),
+                              ("auth", ["keycloak", "keycloak-db", "oauth2-proxy"], "keycloak"),
+                              ("monitoring", ["prometheus", "loki", "promtail", "node-exporter", "cadvisor",
+                                              "alertmanager"], "prom"),
+                              ("devtools", ["adminer"], "adminer")):
+        for i, name in enumerate(names):
+            cpu = round(((len(name) * 7 + i * 13) % 23) / 3 + 0.2, 1)
+            if name == "es-node-1":
+                cpu = 46
+            mem = ((len(name) * 37 + i * 91) % 600) + 40
+            port = [{"IP": "0.0.0.0", "PrivatePort": 3000 + len(name) * 11, "PublicPort": 3000 + len(name) * 11,
+                     "Type": "tcp"}] if i == 0 else []
+            out.append(Container(n, name, f"{img}:{tags[i % 6]}", stack, cpu, mem, port,
+                                 "healthy" if name == "es-node-1" else "", age=ups[i % 4], limit=1024))
+            n += 1
+    for name, img in (("grafana-old", "grafana/grafana:latest"), ("minio", "minio/minio:latest"),
+                      ("portainer", "portainer/portainer-ce:latest"), ("localstack", "localstack/localstack:latest"),
+                      ("jaeger", "jaegertracing/all-in-one:latest"), ("mongo-test", "mongo:latest")):
+        out.append(Container(n, name, img, running=False, age=9 * 86400, ended=3 * 86400))
+        n += 1
+    out.append(Container(n, "blog-cron", "blog/cron:1.2", "blog", running=False, age=9 * 86400, ended=86400))
+    return out
+
+
+SCENARIOS = {"demo": demo, "many": many, "mockup": mockup, "healthy": lambda: mockup(healthy=True), "forty": forty}
 
 
 class State:
@@ -195,8 +303,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.send(404, {"message": f"No such container: {m.group(1)}"})
             if m.group(2) == "json":
                 self.count("inspect")
-                return self.send(200, {"Id": c.id, "Name": "/" + c.name, "Config": {"Tty": False, "Image": c.image},
-                                       "State": {"Running": c.running, "Status": "running" if c.running else "exited"}})
+                with st.lock:
+                    return self.send(200, c.inspect(now))
             if m.group(2) == "stats":
                 self.count("stats")
                 return self.stats(c, q)
@@ -215,10 +323,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return {"read": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)), "name": "/" + c.name, "id": c.id,
                     "cpu_stats": {"cpu_usage": {"total_usage": c.usage}, "system_cpu_usage": int(now * 1e9) * 4,
                                   "online_cpus": 4},
-                    "memory_stats": {"usage": mem + 8 * MB, "limit": 16 * GB, "stats": {"inactive_file": 8 * MB}}}
+                    "memory_stats": {"usage": mem + 8 * MB, "limit": c.limit * MB or 16 * GB,
+                                     "stats": {"inactive_file": 8 * MB}}}
 
     def stats(self, c, q):
-        if not c.running:
+        if not c.running or c.crash:
             return self.send(200, {"read": "0001-01-01T00:00:00Z", "cpu_stats": {}, "memory_stats": {},
                                    "precpu_stats": {}, "id": c.id})
         one = q.get("one-shot") in ("1", "true")
@@ -239,7 +348,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         t0 = self.st.since0 - 60    # fixed times: the same lines every time, like a quiet container
         lines = [(0, "INFO  listening on :80"), (5, "INFO  GET /api/cart 200 12ms"),
                  (7, "WARN  slow query 1.8s (orders)"), (9, "INFO  GET /api/products 200 31ms")]
-        if c.health == "unhealthy":
+        if c.lines:
+            t0, lines = self.st.since0, list(c.lines)
+            if not c.running and not c.crash:
+                t0 = c.finished
+        elif c.health == "unhealthy":
             lines += [(11, "ERROR db pool exhausted (20/20 in use)"), (12, "ERROR health check failed: timeout after 5s"),
                       (14, "WARN  retrying db connection (3)")]
         out = b""
@@ -263,7 +376,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return all(e.get(k.capitalize() if k == "type" else "Action" if k == "event" else k) in v
                        for k, v in filt.items() if k in ("type", "event"))
         with st.lock:
-            past = [e for t, e in st.events if int(t) >= since and (until is None or int(t) <= float(until)) and ok(e)]
+            evs = list(st.events)
+            now = time.time()
+            for c in st.conts.values():     # a crash loop: it died every ~2 min
+                if c.crash:
+                    for k in range(5):
+                        t = now - 2 - k * 125
+                        evs.append((t, {"status": "die", "id": c.id, "Type": "container", "Action": "die",
+                                        "Actor": {"ID": c.id, "Attributes": {"name": c.name}}, "time": int(t)}))
+            past = [e for t, e in sorted(evs, key=lambda x: x[0])
+                    if int(t) >= since and (until is None or int(t) <= float(until)) and ok(e)]
         if until is not None:
             return self.send(200, "".join(json.dumps(e) + "\n" for e in past))
         # a stream: chunked, open until the client goes
@@ -313,15 +435,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if c is None:
                 return self.send(404, {"message": f"No such container: {m.group(1)}"})
             verb = m.group(2)
-            if verb == "start" and c.running or verb == "stop" and not c.running:
+            if verb == "start" and c.running and not c.crash or verb == "stop" and not c.running and not c.crash:
                 return self.send(304)
             if verb in ("stop", "restart", "kill"):
                 c.running, c.code, c.finished = False, 0 if verb != "kill" else 137, time.time()
                 st.event(c, "die")
                 st.event(c, "stop")
             if verb in ("start", "restart"):
-                c.running, c.started = True, time.time()
+                c.running, c.started, c.crash, c.oom, c.code = True, time.time(), False, False, 0
+                if c.health:
+                    c.health = "healthy"
+                c.lines = None
                 st.event(c, "start")
+            elif verb in ("stop", "kill"):
+                c.crash = False
         self.send(204)
 
     def do_DELETE(self):
@@ -402,7 +529,26 @@ class Fake:
                 st.event(c, "create")
                 st.event(c, "start")
             return {"ok": True, "id": c.id[:12]}
-        if w[0] in ("die", "start", "stop") and len(w) == 2:
+        if w[0] in ("oom", "crash", "sick", "heal") and len(w) == 2:
+            with st.lock:
+                c = st.find(w[1])
+                if c is None:
+                    return {"ok": False, "error": "no such container"}
+                if w[0] == "oom":
+                    c.running, c.finished, c.code, c.oom = False, time.time(), 137, True
+                    c.limit = c.limit or 512
+                    c.lines = [(-9, "WARN  memory 498/512 MiB"), (-4, "ERROR cannot allocate memory"),
+                               (-1, "FATAL killed")]
+                    st.event(c, "oom")
+                    st.event(c, "die")
+                elif w[0] == "crash":
+                    c.crash, c.code, c.finished = True, 1, time.time()
+                elif w[0] == "sick":
+                    c.health = "unhealthy"
+                else:
+                    c.health = "healthy" if c.health else ""
+            return {"ok": True}
+        if w[0] in ("die", "start", "stop") and len(w) >= 2:
             with st.lock:
                 c = st.find(w[1])
                 if c is None:
@@ -411,7 +557,8 @@ class Fake:
                     c.running, c.started = True, time.time()
                     st.event(c, "start")
                 else:
-                    c.running, c.finished, c.code = False, time.time(), 1 if w[0] == "die" else 0
+                    c.running, c.finished = False, time.time()
+                    c.code = (int(w[2]) if len(w) > 2 else 1) if w[0] == "die" else 0
                     st.event(c, "die")
             return {"ok": True}
         return {"ok": False, "error": "unknown command"}
@@ -420,10 +567,10 @@ class Fake:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("socket")
-    ap.add_argument("--scenario", default="demo", choices=("demo", "many"))
+    ap.add_argument("--scenario", default="demo", choices=sorted(SCENARIOS))
     ap.add_argument("--ctl")
     a = ap.parse_args()
-    fake = Fake(a.socket, demo() if a.scenario == "demo" else many()).start()
+    fake = Fake(a.socket, SCENARIOS[a.scenario]()).start()
     ctl = a.ctl or a.socket + ".ctl"
     if os.path.exists(ctl):
         os.unlink(ctl)

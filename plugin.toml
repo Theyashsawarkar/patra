@@ -1,6 +1,6 @@
 name = "patra"
 title = "Docker"
-description = "Docker containers: grouped by compose project, live CPU and memory, logs in the preview; restart, stop, start, shell, logs."
+description = "Docker containers, triage first: what needs you and why, stacks that fold, a live card; restart, stop, start, shell, logs."
 version = "0.4.1"
 vyom = "0.7.0"
 icon = ""

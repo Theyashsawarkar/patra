@@ -1,11 +1,17 @@
 """patra (पात्र, "vessel"): Docker containers for Vyom.
 
-Every container, grouped by compose project, the ones that need you first
-(unhealthy, restarting, failed), with live CPU and memory sparklines; the
-strip above says how many run, need you and are stopped; the preview shows
-the image, ports and the last log lines in level colours. Never wakes a
-stopped Docker daemon (it's often socket-activated): it says Docker isn't
-running instead.
+Triage first. A strip of four tiles says the state of everything (how many
+need you and in which stacks, how many run, how many are stopped, the
+total CPU and memory); under it the containers that need you, worst first,
+each with why ("exit 137 · out of memory (512M) · 6 min ago"); then the
+stacks with trouble, opened, each with a dot per container, how many are
+OK and what it costs; the healthy and stopped stacks fold into pills, two
+to a line, so the problems never scroll away (za / zR / zM open and fold).
+The right side is the selected container live: big CPU and memory figures,
+an area chart, the last log lines, the actions.
+
+Never wakes a stopped Docker daemon (it's often socket-activated): it says
+Docker isn't running instead. Reads only while the panel shows.
 """
 import collections
 import json
@@ -15,27 +21,36 @@ import re
 import shutil
 import threading
 import time
+from dataclasses import dataclass
 from datetime import datetime
+from typing import Any
 
-from gi.repository import GLib, Gtk, Pango
+from gi.repository import GLib, Gtk
 from vyom import Hint, Row, Section, ui, util
 from vyom import Plugin as Base
+from vyom.keys import Bind
 
-from . import engine, vim
+from . import engine, model, vim, widgets
 
 # KEYBINDS (generated from patra/vim.py by scripts/keybinds.py; don't edit by hand)
-# keybind: Vyom/docker:normal | Enter | Follow the selected container's logs in a terminal
+# keybind: Vyom/docker:normal | Enter | Follow the selected container's logs in a terminal (on a folded stack: open it)
 # keybind: Vyom/docker:normal | o | Open a shell in the selected container
 # keybind: Vyom/docker:normal | x | Stop the selected container, or start a stopped one
 # keybind: Vyom/docker:normal | R | Restart the selected container
 # keybind: Vyom/docker:normal | d d | Remove the selected stopped container (y confirms)
 # keybind: Vyom/docker:normal | y y | Copy the container's name
 # keybind: Vyom/docker:normal | r | Reload the list now
+# keybind: Vyom/docker:normal | ] t | Jump to the next container that needs you
+# keybind: Vyom/docker:normal | [ t | Jump to the previous container that needs you
+# keybind: Vyom/docker:normal | z a | Toggle the selected stack's fold (open a folded one, fold an open one)
+# keybind: Vyom/docker:normal | z R | Open every stack (the list then scrolls)
+# keybind: Vyom/docker:normal | z M | Fold every stack into pills
 # keybind: Vyom/docker leader:normal | Space c r | Restart the selected container
 # keybind: Vyom/docker leader:normal | Space c s | Stop the selected container, or start a stopped one
 # keybind: Vyom/docker leader:normal | Space c l | Follow the selected container's logs in a terminal
 # keybind: Vyom/docker leader:normal | Space c h | Open a shell in the selected container
 # keybind: Vyom/docker leader:normal | Space o t | Open a shell in the selected container, in a terminal
+# keybind: Vyom/docker leader:normal | Space o p | Open the selected container's port in the browser (localhost)
 # keybind: Vyom/docker leader:normal | Space y y | Copy the container's name
 # keybind: Vyom/docker leader:normal | Space y i | Copy the container's ID
 # keybind: Vyom/docker leader:normal | Space y p | Copy the container's ports
@@ -49,21 +64,24 @@ from . import engine, vim
 # keybind: Vyom/docker leader:normal | Space d d | Remove the selected stopped container (y confirms)
 # END KEYBINDS
 
-HISTORY = 24          # stats samples kept per container while Vyom runs (~1 a refresh)
+HISTORY = 40          # readings kept per container while Vyom runs (2 min at one every 3 s)
 TICK = 3              # seconds between readings while the panel shows
 SOON = 1              # a container read for the first time is read again this soon (CPU needs two readings)
 EVENTS_EVERY = 20     # seconds between reads of the last 10 minutes' restarts
 FRESH = 1.5           # seconds a reading is new enough for search() to filter it instead of asking again
 CLI_LOGS_EVERY = 3    # without the socket, the preview's logs every this many readings (a `docker logs` each)
-AWAY_EVERY = 4        # rows scrolled out of sight: their stats every this many readings (Docker has no
-                      # call for many containers' stats: each is a request, so 40 running cost 40 a reading)
+AWAY_EVERY = 4        # rows out of sight (and folded stacks): their stats every this many readings (Docker
+                      # has no call for many containers' stats: each is a request)
+FACTS_AGAIN = 15      # seconds before an unhealthy container's health checks are read again
+FACTS_MAX = 12        # inspect calls in one reading at most (the rest come with the next)
+STATES = model.STATES
+TROUBLE = set(model.TROUBLE)
 
-# What a container's state means: (word, colour, icon). Red needs you.
-STATES = {"unhealthy": ("Unhealthy", "red", "\U000f0028"), "restarting": ("Restarting", "red", "\U000f0450"),
-          "failed": ("Failed", "red", "\U000f0156"), "healthy": ("Healthy", "green", "\U000f05e0"),
-          "running": ("Running", "green", "\U000f040a"), "paused": ("Paused", "yellow", "\U000f03e4"),
-          "stopped": ("Stopped", "gray", "\U000f04db")}
-TROUBLE = {"unhealthy", "restarting", "failed"}
+
+@dataclass
+class Head(Section):
+    """A heading row patra draws itself (Needs you, a stack's header, Folded)."""
+    data: Any = None
 
 
 def daemon_up():
@@ -78,16 +96,20 @@ def daemon_up():
 
 
 def health(c):
-    st, status = c.get("State", ""), c.get("Status", "")
-    if st == "running":
-        return "unhealthy" if "(unhealthy)" in status else "healthy" if "(healthy)" in status else "running"
-    if st == "restarting":
-        return "restarting"
-    if st == "paused":
-        return "paused"
-    if st == "exited" and "Exited (0)" not in status:
-        return "failed"
-    return "stopped"
+    """The state a container's list entry says (before the events and inspect add to it)."""
+    return model.state(c)
+
+
+def matches(query, text):
+    """The search: every word of it in the text, in any order, any case (one
+    word may also be scattered letters in order, as before)."""
+    words = query.lower().split()
+    if not words:
+        return True
+    t = text.lower()
+    if all(w in t for w in words):
+        return True
+    return len(words) == 1 and util.fuzzy(words[0], t) is not None
 
 
 def to_bytes(text):
@@ -97,19 +119,6 @@ def to_bytes(text):
     mult = {"B": 1, "KB": 1e3, "MB": 1e6, "GB": 1e9, "TB": 1e12, "KiB": 1024, "MiB": 1024 ** 2,
             "GiB": 1024 ** 3, "TiB": 1024 ** 4}.get(m.group(2), 1)
     return float(m.group(1)) * mult
-
-
-def short_bytes(n):
-    for unit, size in (("G", 1024 ** 3), ("M", 1024 ** 2), ("K", 1024)):
-        if n >= size:
-            v = n / size
-            return f"{v:.1f}{unit}" if v < 10 else f"{v:.0f}{unit}"
-    return f"{n:.0f}B"
-
-
-def mem_text(n):
-    """Bytes as `docker stats` writes them: "12.3MiB", "512B"."""
-    return f"{short_bytes(n)}iB" if n >= 1024 else f"{n:.0f}B"
 
 
 def pct(text):
@@ -128,23 +137,6 @@ def theme_hex(name, fallback):
         return "#%02x%02x%02x" % (round(c.red * 255), round(c.green * 255), round(c.blue * 255))
     except (AttributeError, TypeError):
         return fallback
-
-
-def set_text(label, text, markup=False):
-    """A label's text, only when it changed (an unchanged one isn't laid out or drawn again)."""
-    if getattr(label, "_patra_text", None) != (text, markup):
-        label._patra_text = (text, markup)
-        if markup:
-            label.set_markup(text)
-        else:
-            label.set_label(text)
-
-
-def recolor(widget, prefix, color, colors=("red", "green", "yellow", "gray")):
-    for c in colors:
-        if c != color:
-            widget.remove_css_class(f"{prefix}{c}")
-    widget.add_css_class(f"{prefix}{color}")
 
 
 # ------------------------------------------------------------------ reading (worker threads, no widgets)
@@ -190,166 +182,45 @@ def cli_restarts():
     return n
 
 
+def cli_inspect(ids):
+    """`docker inspect` of a few containers (one command) as {id12: facts}."""
+    if not ids:
+        return {}
+    code, out = util.run(["docker", "inspect", *ids], timeout=8)
+    try:
+        items = json.loads(out) if code == 0 else []
+    except ValueError:
+        items = []
+    return {(j.get("Id") or "")[:12]: engine.facts(j) for j in items if isinstance(j, dict)}
+
+
 def cli_logs(cid):
     code, out = util.run(["docker", "logs", "--timestamps", "--tail", "14", cid], timeout=6)
     return out if code == 0 else None
 
 
-class Spark(Gtk.DrawingArea):
-    """A small bar sparkline of the last values, in its CSS colour
-    (t-green / t-red), so a theme applies. set() redraws only this
-    area, and only when the values changed."""
-
-    def __init__(self, color, w=84, h=12):
-        super().__init__(content_width=w, content_height=h, valign=Gtk.Align.CENTER)
-        self.values, self.top = [], None
-        self.add_css_class("drawn")
-        self.add_css_class(f"t-{color}")
-        self.set_draw_func(self.draw)
-
-    def set(self, values, top):
-        values = list(values)
-        if values != self.values or top != self.top:
-            self.values, self.top = values, top
-            self.queue_draw()
-
-    def draw(self, _a, cr, w, h):
-        c = self.get_color()
-        cr.set_source_rgba(c.red, c.green, c.blue, 0.14)
-        cr.rectangle(0, h - 1, w, 1)
-        cr.fill()
-        if not self.values:
-            return
-        top = self.top or max(max(self.values), 1e-9)
-        bw = w / HISTORY
-        x0 = w - bw * len(self.values)
-        for i, v in enumerate(self.values):
-            bh = max(1.0, min(1.0, v / top) * h) if top else 1.0
-            cr.set_source_rgba(c.red, c.green, c.blue, 1 if i == len(self.values) - 1 else 0.7)
-            cr.rectangle(x0 + i * bw + 0.5, h - bh, max(1.0, bw - 1.2), bh)
-            cr.fill()
-
-
-class Sparks(Gtk.Box):
-    """A running container's CPU and memory on its row: two sparklines and
-    the last figures (fixed-width, monospaced: a new figure never moves
-    anything), updated in place on every reading."""
-
-    def __init__(self):
-        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=3, valign=Gtk.Align.CENTER)
-        self.color = "green"
-        self.lines = []
-        for name in ("CPU", "MEM"):
-            spark, val = Spark(self.color), ui.label("…", "patra-spark-val", xalign=1)
-            val.set_width_chars(5)
-            self.lines.append((spark, val))
-            self.append(ui.hbox(ui.label(name, "patra-spark-name", xalign=0), spark, val, spacing=6))
-        self.tip = None
-
-    def update(self, hist, last, color):
-        if color != self.color:
-            self.color = color
-            for spark, _ in self.lines:
-                recolor(spark, "t-", color)
-        cpu = [h[0] for h in hist]
-        mem = [h[1] for h in hist]
-        last = last or {}
-        cpu_text = f"{last['cpu']:.0f}%" if last.get("cpu") is not None else f"{cpu[-1]:.0f}%" if cpu else "…"
-        mem_now = last.get("mem", mem[-1] if mem else None)
-        mem_s = short_bytes(mem_now) if mem_now is not None else "…"
-        (cs, cv), (ms, mv) = self.lines
-        cs.set(cpu, max([100.0] + cpu))
-        ms.set(mem, max(mem) * 1.15 if mem else None)
-        set_text(cv, cpu_text)
-        set_text(mv, mem_s)
-        tip = f"CPU {cpu_text} · memory {mem_s} (the last {len(hist)} readings)"
-        if tip != self.tip:
-            self.tip = tip
-            self.set_tooltip_text(tip)
-
-
-class Detail:
-    """The preview of one container, built once and then updated in place:
-    the same widgets every refresh (no "loading logs…" flash, nothing laid
-    out again unless a text changed)."""
-
-    def __init__(self, plugin, c):
-        self.p, self.c = plugin, c
-        self.key = (c["State"], c["health"])
-        word, color, _ = STATES[c["health"]]
-        self.name = ui.title(c["Names"])
-        self.chip = ui.chip(word, color)
-        head = ui.hbox(self.name, self.chip, spacing=8)
-        self.meta = ui.meta("")
-        running = c["State"] == "running"
-        facts = [("Status", "")] + ([("CPU", "…"), ("Memory", "…")] if running else [])
-        self.multi_ports = "," in c.get("Ports", "")
-        if self.multi_ports:
-            facts.append(("Ports", ""))
-        self.kv = ui.kv(facts)
-        self.vals = {k: self.kv.get_child_at(1, i) for i, (k, _) in enumerate(facts)}
-        for k in ("CPU", "Memory"):
-            if k in self.vals:
-                self.vals[k].add_css_class("patra-num")
-        self.logs = ui.label("loading logs…", "p-mono", xalign=0, wrap=True)
-        self.logs.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
-        self.logs_set = False
-        if running:
-            btns = [("Restart", lambda: plugin.do(self.c, "restart"), "primary", "", "R"),
-                    ("Shell", lambda: plugin.shell(self.c), "", "", "o"),
-                    ("Logs", lambda: plugin.logs(self.c), "", "", "Enter"),
-                    ("Stop", lambda: plugin.do(self.c, "stop"), "danger", "", "x")]
-        else:
-            btns = [("Start", lambda: plugin.do(self.c, "start"), "ok", "", "x"),
-                    ("Logs", lambda: plugin.logs(self.c), "", "", "Enter"),
-                    ("Remove", lambda: plugin.remove(self.c), "danger", "", "d d")]
-        flow = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, column_spacing=8, row_spacing=8,
-                           max_children_per_line=4, homogeneous=False)
-        flow.add_css_class("chips")
-        for b in btns:
-            flow.append(ui.button(*b))
-        self.root = ui.vbox(head, self.meta, self.kv, self.logs, flow, spacing=10)
-        self.update(c)
-
-    def update(self, c):
-        self.c = c
-        p = self.p
-        set_text(self.name, c["Names"])
-        ports = c.get("Ports", "").replace("0.0.0.0:", ":").replace("127.0.0.1:", ":").replace("->", " → ")
-        set_text(self.meta, " · ".join(x for x in (c["Image"], ports.split(", ")[0] if ports else "") if x))
-        set_text(self.vals["Status"], c.get("Status", ""))
-        st = p.stats.get(c["ID"][:12])
-        if "CPU" in self.vals:
-            cpu = st.get("cpu") if st else None
-            set_text(self.vals["CPU"], f"{cpu:.2f}%" if cpu is not None else "…")
-            set_text(self.vals["Memory"], f"{mem_text(st['mem'])} / {mem_text(st['limit'])}" if st else "…")
-        if "Ports" in self.vals:
-            set_text(self.vals["Ports"], ports.replace(", ", "\n"))
-        text = p.logs_text.get(c["ID"])
-        if text is not None:
-            self.logs_set = True
-            if text:
-                set_text(self.logs, p.color_logs(text), markup=True)
-            else:
-                set_text(self.logs, "(no logs)")
-
-
 class Plugin(Base):
-    name, title, icon, color = "patra", "Docker", "", "blue"
+    name, title, icon, color = "patra", "Docker", "\U000f0868", "blue"
     placeholder = "Filter containers…"
     preview = True
-    preview_width = 340
-    # Vyom's own live refresh (`live = 3`) runs search() again and rebuilds
-    # the list's rows and the whole preview every time: the right side
-    # flickered every 3 s. patra reads on its own timer and changes on
-    # screen only what changed (see tick()).
+    preview_width = 330
+    # Vyom's own live refresh would run search() again and rebuild the rows
+    # and the preview every time (they flickered); patra reads on its own
+    # timer and changes on screen only what changed (see sync()).
     live = 0
-    hints = [Hint("Enter", "logs"), Hint("x", "stop/start"), Hint("R", "restart"), Hint("o", "shell"),
-             Hint("d d", "remove")]
+    hints = [Hint("Enter", "logs"), Hint("R", "restart"), Hint("x", "stop/start"), Hint("o", "shell"),
+             Hint("]t", "next problem"), Hint("za", "fold")]
     modal = True                # vim keys (Vyom 0.7): NORMAL first, / filters
     start_mode = "normal"
     key_groups = vim.GROUPS
-    empty_text = "No containers"
+
+    @property
+    def empty_text(self):
+        """The empty list's words: what was searched for, when it was a search."""
+        q = self.panel.query().strip() if self.panel is not None else ""
+        if q:
+            return f"No container matches “{q}”"
+        return f"No {self.only} containers" if self.only else "No containers"
 
     def __init__(self, vyom, conf):
         super().__init__(vyom, conf)
@@ -357,10 +228,16 @@ class Plugin(Base):
         self.snap = None          # the last reading: {"up", "api", "conts", "at"}
         self.api = True           # Docker's socket answers (else the docker command)
         self.engine_stats = engine.Stats()
-        self.hist = {}            # id12 -> deque of (cpu %, memory bytes)
+        self.hist = {}            # id12 -> deque of (time, cpu %, memory bytes): kept while Vyom runs
+        self.total = collections.deque(maxlen=HISTORY)   # (time, every container's CPU together)
+        self.facts = {}           # id12 -> (key, when read, inspect's facts): only the ones that need it
         self.restarts = {}        # id12 -> deaths in the last 10 minutes
         self.events_at = 0.0
-        self.counts = None        # (running, trouble, stopped) for the strip
+        self.host_mem = model.meminfo_total()
+        self.view = None          # the last reading worked out: infos, groups, opened stacks, strip figures
+        self.overrides = {}       # stack -> True opened / False folded (za, zR, zM), until the panel closes
+        self.expanded = set()     # stacks whose stopped members show as rows (za on their line)
+        self.pill_col = 0         # which of the two pills on a pill line is selected
         self.only = ""            # Space f: "", "running", "stopped" or "trouble"
         self.sort_by = ""         # Space s: "", "cpu", "mem" or "name"
         self.timer = 0            # the next reading's GLib timer
@@ -368,26 +245,35 @@ class Plugin(Base):
         self.busy = False         # a reading runs
         self.again = False        # read again as soon as it lands (an action happened)
         self.reads = 0
-        self.want = None          # the container to select again after a rebuild of the list
-        self.details = collections.OrderedDict()   # ID -> Detail (the last few previews)
+        self.want = None          # the item (its key) to select again after the list is rebuilt
+        self.want_index = 0       # where it was (a removed one's neighbour is selected instead)
+        self.page_h = 0           # the list's height on screen (what fits before stacks fold)
+        self.cards = collections.OrderedDict()   # (ID, running) -> LiveCard (the last few)
+        self.row_cache = collections.OrderedDict()   # a row's skeleton -> its widgets (reused by a rebuild)
+        self.stack_card = None
+        self.strip_w = None
+        self.toptag = None
         self.logs_text = {}       # ID -> its last log lines (text)
         self.logs_busy = set()
-        self.colors = {"red": "#f38ba8", "yellow": "#f9e2af", "green": "#a6e3a1", "dim": "#6c7086"}
+        self.colors = {"red": "#ff9389", "yellow": "#f3d47f", "green": "#8ee2a6", "dim": "#6a6d74",
+                       "sub0": "#b3b5ba", "sub1": "#cdcfd3"}
         self.terminal = self.conf.get("terminal") or os.environ.get("TERMINAL") or \
             next((t for t in ("kitty", "foot", "alacritty", "wezterm") if shutil.which(t)), "xterm")
 
     # ------------------------------------------------------------ lifecycle
     def opened(self, args):
         super().opened(args)
-        self.colors = {"red": theme_hex("red", "#f38ba8"), "yellow": theme_hex("yellow", "#f9e2af"),
-                       "green": theme_hex("green", "#a6e3a1"), "dim": theme_hex("gray", "#7f849c")}
-        self.details.clear()
+        self.colors = {"red": theme_hex("red", "#ff9389"), "yellow": theme_hex("yellow", "#f3d47f"),
+                       "green": theme_hex("green", "#8ee2a6"), "dim": theme_hex("gray", "#80838a"),
+                       "sub0": theme_hex("sub0", "#b3b5ba"), "sub1": theme_hex("sub1", "#cdcfd3")}
+        self.watch_scroll()
         self.start_ticking(0)
 
     def closed(self):
         self.stop_ticking()
-        self.details.clear()      # the widgets go with the panel's rows; the readings stay
-        self.logs_text.clear()
+        self.logs_text.clear()    # the cards and row widgets stay (a reopen reuses them); the readings stay
+        self.overrides.clear()    # the next opening shows the triage again
+        self.expanded.clear()
 
     def parked(self):
         """Out of sight (another workspace): no readings until it shows again."""
@@ -434,9 +320,10 @@ class Plugin(Base):
     # ------------------------------------------------------------ reading
     def tick(self):
         """One reading in a worker thread: whether Docker runs, the list,
-        the running containers' stats, the preview's logs, now and then the
-        restarts; all over one kept-alive connection to the socket. The
-        next one is timed from when this one lands, so two never overlap."""
+        the running containers' stats, why the ones in trouble are (inspect,
+        cached), the preview's logs, now and then the restarts; all over one
+        kept-alive connection to the socket. The next one is timed from when
+        this one lands, so two never overlap."""
         self.timer = 0
         if not self.showing() or self.busy:
             return False
@@ -449,28 +336,31 @@ class Plugin(Base):
             snap = None
             try:
                 snap = self.read(stats=True, logs_for=logs_for, n=n, seen=seen)
-            except Exception:   # a bug in a reading mustn't stop the next one)
+            except Exception:   # a bug in a reading mustn't stop the next one
                 logging.getLogger("vyom.patra").exception("reading failed")
             GLib.idle_add(self.landed, gen, snap, priority=GLib.PRIORITY_DEFAULT)
         threading.Thread(target=work, daemon=True).start()
         return False
 
     def on_screen(self):
-        """The IDs of the rows in sight (and the selected one), or None when
-        that can't be told: those are read every time, the others now and
-        then (AWAY_EVERY)."""
+        """The IDs of the containers in sight (and the selected one), or None
+        when that can't be told: those are read every time, the others (and
+        the ones folded into pills) now and then (AWAY_EVERY)."""
         p = self.panel
         try:
             adj = p.scroll.get_vadjustment()
             top, bottom = adj.get_value(), adj.get_value() + adj.get_page_size()
             seen = set()
             for r, w in p.items:
+                d = r.data or {}
+                if d.get("kind") != "c":
+                    continue
                 res = w.translate_coordinates(p.list, 0, 0)
                 if not res or (len(res) == 3 and not res[0]):
                     continue
                 y = res[-1]
                 if y + w.get_height() >= top and y <= bottom:
-                    seen.add((r.data or {}).get("ID"))
+                    seen.add(d.get("ID"))
             sel = self.preview_id()
             if sel:
                 seen.add(sel)
@@ -478,8 +368,25 @@ class Plugin(Base):
         except (AttributeError, TypeError, IndexError):
             return None
 
+    def wanted_facts(self, conts, restarts, sel=None, now=None):
+        """The containers whose inspect answer is missing or out of date: the
+        ones that need you, a crash loop's, the selected one (worker thread)."""
+        now = now or time.monotonic()
+        out = []
+        for c in conts:
+            cid = c["ID"][:12]
+            r = restarts.get(cid, 0)
+            if not (model.needs_facts(c, r) or cid == sel):
+                continue
+            key = model.facts_key(c, r)
+            had = self.facts.get(cid)
+            stale = had is not None and "(unhealthy)" in (c.get("Status") or "") and now - had[1] > FACTS_AGAIN
+            if had is None or had[0] != key or stale:
+                out.append((cid, key))
+        return out[:FACTS_MAX]
+
     def read(self, stats=False, logs_for=None, n=0, seen=None):
-        """A reading (worker thread): {"up", "api", "conts", "stats", "restarts", "logs", "t0", "at"}."""
+        """A reading (worker thread): {"up", "api", "conts", "stats", "restarts", "facts", "logs", "t0", "at"}."""
         now = time.monotonic()
         if not daemon_up():
             return {"up": False, "api": self.api, "conts": [], "t0": now, "at": now}
@@ -490,9 +397,8 @@ class Plugin(Base):
                 return {"up": False, "api": self.api, "conts": [], "t0": now, "at": time.monotonic()}
             if not api:           # no access to Docker's socket: the commands
                 conts = cli_ps()
-            for c in conts:
-                c["health"] = health(c)
             snap = {"up": True, "api": api, "conts": conts, "t0": now, "at": now}
+            restarts = self.restarts
             if stats:
                 running = [c["ID"][:12] for c in conts if c.get("State") == "running"]
                 ids = running if seen is None else [cid for cid in running if cid in seen]
@@ -501,9 +407,14 @@ class Plugin(Base):
                 snap["soon"] = api and self.engine_stats.needs_second(ids)
                 if time.time() - self.events_at > EVENTS_EVERY:
                     self.events_at = time.time()
-                    snap["restarts"] = (engine.restarts(10, s) if api else None) or ({} if api else cli_restarts())
+                    restarts = snap["restarts"] = (engine.restarts(model.WINDOW_MIN, s) if api else None) or \
+                        ({} if api else cli_restarts())
                 if logs_for and (api or n % CLI_LOGS_EVERY == 1):
-                    snap["logs"] = (logs_for, engine.logs(logs_for, 14, s) if api else cli_logs(logs_for))
+                    snap["logs"] = (logs_for, engine.logs(logs_for, 6, s) if api else cli_logs(logs_for))
+            want = self.wanted_facts(conts, restarts, logs_for[:12] if logs_for else None, now)
+            if want:
+                got = {cid: engine.inspect(cid, s) for cid, _ in want} if api else cli_inspect([c for c, _ in want])
+                snap["facts"] = {cid: (key, now, got.get(cid)) for cid, key in want if got.get(cid)}
         snap["at"] = time.monotonic()    # when it was read to the end (the commands take a second or two)
         return snap
 
@@ -528,211 +439,381 @@ class Plugin(Base):
             self.api = snap.get("api", self.api)
         if "restarts" in snap:
             self.restarts = snap["restarts"]
+        if snap.get("facts"):
+            self.facts.update(snap["facts"])
+        if snap.get("up") and snap.get("conts") is not None:
+            alive = {c["ID"][:12] for c in snap["conts"]}
+            for d in (self.hist, self.facts):
+                for cid in [c for c in d if c not in alive]:
+                    del d[cid]
         if "stats" in snap:
-            st = snap["stats"]
+            st, t = snap["stats"], time.time()
             for cid, v in st.items():
                 if v.get("cpu") is not None:
-                    self.hist.setdefault(cid, collections.deque(maxlen=HISTORY)).append((v["cpu"], v["mem"]))
+                    self.hist.setdefault(cid, collections.deque(maxlen=HISTORY)).append((t, v["cpu"], v["mem"]))
             running = set(snap.get("running", st))
-            for cid in [c for c in self.hist if c not in running]:
-                del self.hist[cid]
             self.stats = {cid: st.get(cid, self.stats.get(cid)) for cid in running
                           if st.get(cid, self.stats.get(cid)) is not None}
+            if any(v.get("cpu") is not None for v in st.values()):
+                self.total.append((t, sum((v.get("cpu") or 0.0) for v in self.stats.values())))
         if snap.get("logs") and snap["logs"][1] is not None:
             self.logs_text[snap["logs"][0]] = snap["logs"][1]
 
     def search(self, q):
         snap = self.snap
         if snap is None or time.monotonic() - snap.get("at", 0) > FRESH:
-            snap = self.read()    # the list only (a few ms); the stats come with the next reading
+            snap = self.read()    # the list (and why the ones in trouble are); the stats come with the next reading
+            if snap.get("facts"):
+                self.facts.update(snap["facts"])
             self.snap = snap
-        rows, self.counts = self.rows(snap, q)
+        rows, self.view = self.rows(snap, q)
         return rows
 
     # ------------------------------------------------------------ the rows
-    def rows(self, snap, q):
-        """(the rows for this reading and filter, the strip's counts). No widgets: also runs in search()'s thread."""
-        if not snap["up"]:
-            return [Row("Docker isn't running", "Enter starts it (docker.service)", icon=STATES["stopped"][2], color="gray",
-                        data={"kind": "start"})], None
-        conts = snap["conts"]
-        counts = (sum(c["State"] == "running" and c["health"] not in TROUBLE for c in conts),
-                  sum(c["health"] in TROUBLE for c in conts),
-                  sum(c["health"] in ("stopped", "paused") for c in conts))
-        groups = {}
+    def budget(self):
+        """The list's height (px): what fits before stacks fold into pills."""
+        if self.page_h > 100:
+            return self.page_h - 6
+        h = 650
+        try:
+            h = self.panel.sizes()[1]
+        except (AttributeError, TypeError, IndexError):
+            pass
+        return h - 62 - 40 - 92 - 6
+
+    def infos(self, conts):
+        out = []
         for c in conts:
-            if q and util.fuzzy(q, c["Names"] + " " + c["Image"]) is None:
-                continue
-            if self.only and not self.shown(c):
-                continue
-            labels = dict(kv.split("=", 1) for kv in c.get("Labels", "").split(",") if "=" in kv)
-            groups.setdefault(labels.get("com.docker.compose.project", ""), []).append(c)
-        stats = self.stats
+            cid = c["ID"][:12]
+            r = self.restarts.get(cid, 0)
+            had = self.facts.get(cid)
+            # an inspect answer counts only for the state it was read in (a restarted container's old
+            # health checks or exit code are no longer true)
+            facts = had[2] if had is not None and had[0] == model.facts_key(c, r) else None
+            out.append(model.Info(c, self.stats.get(cid), facts, r))
+        return out
 
-        def order(c):   # the ones that need you, then running, then stopped (or Space s's order)
-            st = stats.get(c["ID"][:12], {})
-            if self.sort_by == "cpu":
-                return (-(st.get("cpu") or 0.0), c["Names"])
-            if self.sort_by == "mem":
-                return (-st.get("mem", 0.0), c["Names"])
-            if self.sort_by == "name":
-                return (c["Names"].lower(),)
-            return (0 if c["health"] in TROUBLE else 1 if c["State"] == "running" else 2, c["Names"])
-
-        def trouble(p):
-            return any(c["health"] in TROUBLE for c in groups[p])
+    def rows(self, snap, q):
+        """(the rows for this reading and filter, the view: what the strip,
+        the headers and the pills show). No widgets: also runs in search()'s thread."""
+        if not snap["up"]:
+            return [Row("Docker isn't running", "Enter starts it (docker.service)", icon=STATES["stopped"][2],
+                        color="gray", data={"kind": "start", "key": "start"})], None
+        everyone = self.infos(snap["conts"])
+        infos = [i for i in everyone if matches(q, f"{i.name} {i.c.get('Image', '')} {i.stack}") and self.shown(i)]
+        groups = {}
+        for i in infos:
+            groups.setdefault(i.stack, []).append(i)
+        order, opened = model.plan(infos, self.budget(), self.overrides, all_open=bool(q or self.only),
+                                   expanded=self.expanded)
+        hot = model.busiest(everyone)
+        view = {"infos": {i.id: i for i in everyone}, "groups": groups, "opened": opened, "order": order,
+                "strip": model.strip(everyone), "hot": hot.id if hot else None}
         rows = []
-        for proj in sorted(groups, key=lambda p: (not trouble(p), p == "", p)):
-            items = sorted(groups[proj], key=order)
-            up = sum(c["State"] == "running" for c in items)
-            note = "needs you" if trouble(proj) else "all running" if up == len(items) else \
-                "stopped" if up == 0 else f"{up} of {len(items)} running"
-            if self.only or self.sort_by:
-                note += " · " + " · ".join(x for x in (self.only and f"only {self.only}",
-                                                      self.sort_by and f"by {self.sort_by}") if x)
-            rows.append(Section(f"{proj} · compose" if proj else "Containers", len(items), note))
-            rows += [self.row(c) for c in items]
-        return rows, counts
+        trouble = sorted([i for i in infos if i.trouble], key=lambda i: (model.RANK[i.state], i.name.lower()))
+        if trouble:
+            rows.append(Head("Needs you", len(trouble), "worst first", data={"kind": "needs", "key": "h:needs"}))
+            rows += [self.row(i, tag=True) for i in trouble]
+        folded = []
+        for s in order:
+            if s not in opened:
+                folded.append(s)
+                continue
+            items = groups[s]
+            rows.append(Head(s or "no stack", len(items), "", data={"kind": "stack", "stack": s, "key": f"h:{s}"}))
+            live, dead = model.members_order(items, self.sort_by)
+            rows += [self.row(i) for i in live]
+            if dead and s in self.expanded:
+                rows += [self.row(i) for i in dead]
+            elif dead:
+                rows.append(Row(f"{len(dead)} stopped", ", ".join(i.name for i in dead), icon=STATES["stopped"][2],
+                                color="gray", dim=True,
+                                data={"kind": "stopped", "stack": s, "key": f"s:{s}",
+                                      "names": [i.name for i in dead]}))
+        if folded:
+            title = "Folded" if opened else "Stacks"
+            rows.append(Head(title, len(folded), "opens", data={"kind": "folded", "key": "h:folded"}))
+            for k in range(0, len(folded), 2):
+                pair = folded[k:k + 2]
+                rows.append(Row(" ".join(s or "no stack" for s in pair), "", data={
+                    "kind": "pills", "stacks": pair, "key": "p:" + "|".join(pair)}))
+        return rows, view
 
-    def row(self, c):
-        h = c["health"]
-        word, color, icon = STATES[h]
-        status = c.get("Status", "")
-        when = re.sub(r"\s*\((un)?healthy\)|\s*\(health: starting\)", "", status)
-        when = when[0].lower() + when[1:] if when else ""
-        sub = f"{word} · {when}" if when else word
-        dead = self.restarts.get(c["ID"][:12], 0)
-        if dead and h in TROUBLE:
-            sub = f"{word} · restarted {dead}× in 10 min"
-        ports = c.get("Ports", "").replace("0.0.0.0:", ":").replace("127.0.0.1:", ":").replace("[::]:", ":")
-        port = ports.split(",")[0].replace("->", " → ").strip() if ports else ""
-        if port and h not in TROUBLE:
-            sub += f" · {port}"
-        sub = GLib.markup_escape_text(sub)
-        if h in TROUBLE:
-            sub = f"<span foreground='{self.colors['red']}'>{sub}</span>"
-        return Row(GLib.markup_escape_text(c["Names"]), sub, icon=icon, color=color, markup=True,
-                   dim=h == "stopped", data={"kind": "c", **c})
+    def row(self, i, tag=False):
+        st = i.state
+        word, color, icon = STATES[st]
+        c = i.c
+        if st in TROUBLE:
+            text = model.reason(c, st, i.facts, i.restarts)
+            col = self.colors["yellow" if st == "restarting" else "red"]
+            sub = f"<span foreground='{col}'>{GLib.markup_escape_text(text)}</span>"
+        elif st == "stopped":
+            code, when = model.exit_code(c, i.facts), model.ago(c, i.facts)
+            sub = GLib.markup_escape_text(" · ".join(x for x in ("Stopped", f"exit {code}" if code is not None
+                                                                 else "", when) if x))
+        else:
+            up = model.uptime(c)
+            sub = GLib.markup_escape_text(f"{word} · {up}" if up else word)
+        return Row(GLib.markup_escape_text(i.name), sub, icon=icon, color=color, markup=True, dim=st == "stopped",
+                   data={"kind": "c", "key": f"c:{i.id}", "tag": tag, "state": st, **c})
 
     @staticmethod
     def skeleton(rows):
-        """What a row looks like apart from its changing words: two lists with
-        the same skeleton are updated in place, never rebuilt."""
+        """What the list looks like apart from its changing words and figures:
+        two lists with the same skeleton are updated in place, never rebuilt."""
         out = []
         for r in rows:
+            d = r.data or {}
             if isinstance(r, Section):
-                out.append(("s", r.title, r.count, r.note))
+                out.append(("h", d.get("key", r.title), r.count if d.get("kind") != "folded" else r.title))
+            elif d.get("kind") == "c":
+                out.append(("r", d.get("key"), d.get("state"), d.get("tag"), d.get("Names")))
             else:
-                d = r.data or {}
-                out.append(("r", r.title, r.icon, r.color, r.dim, d.get("kind"), d.get("ID"), d.get("State"),
-                            d.get("health"), d.get("Names")))
+                out.append((d.get("kind"), d.get("key"), r.title))
         return out
+
+    # ------------------------------------------------------------ patra's own row widgets
+    def build_row(self, r):
+        """patra's widget for one of its rows (core's row widget is replaced by
+        it). The same row (same container, state and place) gets back the
+        widget it had: a reopen or a rebuild builds only what's new."""
+        d = r.data or {}
+        kind = d.get("kind")
+        skel = self.skeleton([r])[0]
+        v = self.row_cache.get(skel)
+        if v is not None:
+            old = v.root.get_parent()
+            if old is not None:
+                old.set_child(None)
+            self.row_cache.move_to_end(skel)
+            self.update_view(v, r)
+            return v.root
+        if kind == "c":
+            v = widgets.ContainerRow(d["state"], d.get("tag"))
+        elif kind == "needs":
+            v = widgets.Heading("Needs you", "red", "worst first ·", "]t")
+        elif kind == "folded":
+            v = widgets.Heading(r.title, "", "opens", "za", cap_first=True)
+        elif kind == "stack":
+            v = widgets.StackHeader()
+        elif kind == "stopped":
+            v = widgets.StoppedLine()
+        elif kind == "pills":
+            v = widgets.PillLine(len(d["stacks"]), self.pill_clicked)
+        else:
+            return None
+        v.data = d
+        v.root.add_css_class(f"patra-k-{kind}")
+        self.update_view(v, r)
+        self.row_cache[skel] = v
+        while len(self.row_cache) > 160:
+            self.row_cache.popitem(last=False)
+        return v.root
+
+    def update_view(self, v, r):
+        view, d = self.view, r.data or {}
+        if view is None:
+            return
+        kind = d.get("kind")
+        if kind == "c":
+            i = view["infos"].get(d["ID"][:12])
+            if i is not None:
+                v.update(i, self.hist.get(i.id), view["hot"] == i.id, r.subtitle)
+        elif kind in ("needs", "folded"):
+            v.update(r.count)
+        elif kind == "stack":
+            v.update(d["stack"], view["groups"].get(d["stack"], []))
+        elif kind == "stopped":
+            v.update(d["names"])
+        elif kind == "pills":
+            v.update(d["stacks"], view["groups"])
+
+    def adopt(self):
+        """patra's widgets into the list rows core built (the first ones, and
+        more as you scroll or move down): core's own row widget is replaced
+        once per row, before the frame that shows it."""
+        p = self.panel
+        lst = getattr(p, "list", None)
+        if lst is None:
+            return
+        rows = getattr(p, "pending_rows", [])
+        child, k = lst.get_first_child(), 0
+        while child is not None and k < len(rows):
+            inner = child.get_child()
+            if not hasattr(inner, "_patra"):
+                w = self.build_row(rows[k])
+                if w is not None:
+                    child.set_child(w)
+            child, k = child.get_next_sibling(), k + 1
+
+    def watch_scroll(self):
+        p = self.panel
+        if p is None or getattr(p, "_patra_scroll", False) or not hasattr(p, "scroll"):
+            return
+        p._patra_scroll = True
+        adj = p.scroll.get_vadjustment()
+        adj.connect("value-changed", lambda *_: self.adopt())
+        adj.connect("notify::page-size", lambda a, _p: self.page_size(a))
+
+    def page_size(self, adj):
+        h = int(adj.get_page_size())
+        if h > 100 and abs(h - self.page_h) > 2:
+            first = self.page_h == 0
+            self.page_h = h
+            if not first or abs(h - 6 - self.budget()) > 4:
+                GLib.idle_add(lambda: (self.sync(), False)[1])
+
+    def views(self):
+        """(view, row) for every built row patra drew."""
+        p = self.panel
+        lst = getattr(p, "list", None)
+        if lst is None:
+            return
+        rows = getattr(p, "pending_rows", [])
+        child, k = lst.get_first_child(), 0
+        while child is not None and k < len(rows):
+            inner = child.get_child()
+            v = getattr(inner, "_patra", None)
+            if v is not None:
+                yield v, rows[k]
+            child, k = child.get_next_sibling(), k + 1
 
     def sync(self):
         """A reading onto the screen: when the list has the same rows, only
-        the words, figures and sparklines that changed; else the list again
-        (the selected container stays selected)."""
+        the words, figures and lines that changed; else the list again (the
+        selected item stays selected)."""
         p = self.panel
         if p is None or self.snap is None or not self.showing() or getattr(p, "in_flight", False):
             return
-        rows, counts = self.rows(self.snap, p.query())
+        rows, view = self.rows(self.snap, p.query())
         shown = getattr(p, "shown", None)
         if shown is None or len(shown) != len(rows) or self.skeleton(shown) != self.skeleton(rows):
-            sel = p.selected_row()
-            if sel is not None and (sel.data or {}).get("kind") == "c":
-                self.want = sel.data["ID"]
+            self.keep_selection()
+            self.view = view
             if hasattr(p, "refresh_now"):
                 p.refresh_now(keep_selection=True)
             else:
                 self.refresh()
             return
-        built = {(r.data or {}).get("ID"): (r, w) for r, w in getattr(p, "items", [])}
-        for old, new in zip(shown, rows):
-            if isinstance(new, Section) or (new.data or {}).get("kind") != "c":
-                continue
-            old.data.update(new.data)      # the shown row and the built one share this dict
-            if old.subtitle != new.subtitle:
+        self.view = view
+        built = list(self.views())
+        for (v, old), new in zip(built, rows):
+            if old.data is not None and new.data is not None:
+                old.data.update(new.data)        # the shown row and the built one share this dict
+            if isinstance(old, Section):
+                old.count = new.count
+            else:
                 old.subtitle = new.subtitle
-                r, w = built.get(new.data["ID"], (None, None))
-                if r is not None:
-                    r.subtitle = new.subtitle
-                    sub = self.subtitle_label(w)
-                    if sub is not None:
-                        set_text(sub, new.subtitle, markup=True)
-        self.add_sparks()
-        if counts != self.counts:
-            self.counts = counts
-            p.refresh_strip()
-        sel = p.selected_row()
-        d = self.details.get((sel.data or {}).get("ID")) if sel is not None else None
-        if d is not None and d.root.get_parent() is not None:
-            d.update(sel.data)
-
-    @staticmethod
-    def subtitle_label(w):
-        """The subtitle label in one of Vyom's row widgets (row > text box > title box, subtitle)."""
-        box = w.get_child() if hasattr(w, "get_child") else None
-        text = box.get_first_child().get_next_sibling() if box is not None else None
-        sub = text.get_first_child().get_next_sibling() if text is not None and text.get_first_child() else None
-        return sub if isinstance(sub, Gtk.Label) else None
+            self.update_view(v, new)
+        for old, new in zip(shown, rows):
+            if old.data is not None and new.data is not None and old.data is not new.data:
+                old.data.update(new.data)
+            if not isinstance(old, Section):
+                old.subtitle = new.subtitle
+        self.update_strip()
+        self.update_card()
 
     # ------------------------------------------------------------ the strip
     def build_strip(self):
-        """How many run, need you and are stopped; and the sparklines on the
-        rows (drawn here: the panel calls this right after it built them)."""
-        self.add_sparks()
-        if self.want is not None:   # a rebuild patra asked for: the same container stays selected
+        """The four tiles over the list (the same widgets every time, updated)."""
+        self.adopt()
+        if self.want is not None:   # a rebuild patra asked for: the same item stays selected
             want, self.want = self.want, None
             GLib.idle_add(self.reselect, want, priority=GLib.PRIORITY_HIGH)
-        if not self.counts:
+        if self.view is None:
             return None
-        run, bad, stop = self.counts
-        specs = [(f"{run} running", "green", "\U000f040a")]
-        if bad:
-            specs.append((f"{bad} unhealthy", "red", "\U000f0028"))
-        specs.append((f"{stop} stopped", "gray", "\U000f04db"))
-        row = ui.hbox(*[ui.chip(*s) for s in specs], spacing=8)
-        if bad:
-            row.append(ui.label("they need you: first in the list", "patra-strip-note",
-                                hexpand=True, xalign=1, valign=Gtk.Align.CENTER))
-        row.add_css_class("patra-strip")
-        return row
+        if self.strip_w is None:
+            self.strip_w = widgets.Strip()
+        root = self.strip_w.root
+        if root.get_parent() is not None:
+            root.get_parent().remove(root)
+        self.update_strip()
+        return root
 
-    def reselect(self, cid):
+    def update_strip(self):
+        if self.strip_w is not None and self.view is not None:
+            self.strip_w.update(self.view["strip"], [c for _t, c in self.total], self.host_mem)
+
+    def header_extra(self):
+        self.toptag = widgets.lbl("trouble first", "patra-toptag", valign=Gtk.Align.CENTER)
+        self.set_toptag()
+        return self.toptag
+
+    def set_toptag(self):
+        if self.toptag is None:
+            return
+        bits = [x for x in (self.only and f"only {self.only}", self.sort_by and f"by {self.sort_by}") if x]
+        widgets.set_text(self.toptag, " · ".join(bits) if bits else "trouble first")
+
+    def item_key(self, row):
+        d = (row.data or {}) if row is not None else {}
+        if d.get("kind") == "pills":
+            return f"pill:{d['stacks'][min(self.pill_col, len(d['stacks']) - 1)]}"
+        return d.get("key")
+
+    def keep_selection(self):
+        """The selected item stays selected through the next rebuild."""
+        p = self.panel
+        if p is not None and self.want is None:
+            self.want = self.item_key(p.selected_row())
+            self.want_index = p.sel
+
+    def find(self, key):
+        """(index in the list's items, pill column) of an item key, or (-1, 0)."""
+        items = getattr(self.panel, "items", [])
+        if key is None:
+            return -1, 0
+        if key.startswith("pill:"):
+            s = key[5:]
+            for k, (r, _w) in enumerate(items):
+                d = r.data or {}
+                if d.get("kind") == "pills" and s in d["stacks"]:
+                    return k, d["stacks"].index(s)
+            return -1, 0
+        if key.startswith("stack:"):        # a stack just opened: its first row
+            s = key[6:]
+            for k, (r, _w) in enumerate(items):
+                d = r.data or {}
+                if d.get("kind") in ("c", "stopped") and not d.get("tag") and \
+                        (d.get("stack") == s or (d.get("kind") == "c" and model.stack_of(d) == s)):
+                    return k, 0
+            return self.find(f"pill:{s}")
+        for k, (r, _w) in enumerate(items):
+            if (r.data or {}).get("key") == key:
+                return k, 0
+        if key.startswith("c:"):            # a container now in its stack's stopped line, or folded
+            info = (self.view or {}).get("infos", {}).get(key[2:14])
+            if info is not None:
+                k, col = self.find(f"s:{info.stack}")
+                return (k, col) if k >= 0 else self.find(f"pill:{info.stack}")
+        return -1, 0
+
+    def reselect(self, key):
         p = self.panel
         if p is None:
             return False
-        sel = p.selected_row()
-        if sel is not None and (sel.data or {}).get("ID") == cid:
-            return False
-        i = next((i for i, (r, _) in enumerate(getattr(p, "items", [])) if (r.data or {}).get("ID") == cid), -1)
-        if i >= 0:
-            p.select(i)
+        if isinstance(key, tuple):          # (wanted, fallback)
+            k, col = self.find(key[0])
+            if k < 0:
+                k, col = self.find(key[1])
+        else:
+            k, col = self.find(key)
+        if k < 0:                           # it's gone (removed): its neighbour, where it was
+            k, col = min(getattr(self, "want_index", 0), len(p.items) - 1), 0
+            if k < 0:
+                return False
+        self.pill_col = col
+        if k == p.sel:
+            p.update_preview()
+        else:
+            p.select(k)
         return False
 
-    def add_sparks(self):
-        """Sparklines on the running rows: made once per row widget, then updated."""
-        for r, w in getattr(self.panel, "items", []):
-            c = r.data or {}
-            if c.get("kind") != "c" or c.get("State") != "running":
-                continue
-            box = w.get_child() if hasattr(w, "get_child") else None
-            text = box.get_first_child().get_next_sibling() if box is not None else None
-            if text is None:
-                continue
-            sp = getattr(box, "_patra_spark", None)
-            if sp is None:
-                sp = box._patra_spark = Sparks()
-                box.insert_child_after(sp, text)
-            cid = c["ID"][:12]
-            sp.update(self.hist.get(cid, ()), self.stats.get(cid), "red" if c["health"] in TROUBLE else "green")
-
     # ------------------------------------------------------------ the preview
-    def color_logs(self, text):
-        """docker logs --timestamps → Pango: times dim, ERROR red, WARN
-        yellow, INFO green."""
+    def color_logs(self, text, n=14):
+        """docker logs --timestamps → Pango lines (the last n): times dim, ERROR red, WARN yellow, INFO green."""
         out = []
-        for line in text.splitlines()[-14:]:
+        for line in [x for x in text.splitlines() if x.strip()][-n:]:
             ts, _, msg = line.partition(" ")
             stamp = ""
             if re.match(r"\d{4}-\d\d-\d\dT", ts):
@@ -743,14 +824,14 @@ class Plugin(Base):
             else:
                 msg = line
             msg = GLib.markup_escape_text(msg[:220])
-            for pat, col in ((r"\b(ERROR|ERR|FATAL|CRITICAL|PANIC|error|fatal)\b", "red"),
-                             (r"\b(WARN|WARNING|warn|warning)\b", "yellow"), (r"\b(INFO|info)\b", "green")):
-                msg, n = re.subn(pat, lambda m, c=col: f"<span foreground='{self.colors[c]}'>{m.group(0)}</span>",
+            for pat, col in ((r"\b(ERROR|ERR|FATAL|CRITICAL|PANIC|error|fatal)\b|\[ERROR\]|\bkilled\b", "red"),
+                             (r"\b(WARN|WARNING|warn|warning)\b|\[Warning\]", "yellow"), (r"\b(INFO|info)\b", "green")):
+                msg, k = re.subn(pat, lambda m, c=col: f"<span foreground='{self.colors[c]}'>{m.group(0)}</span>",
                                  msg, count=1)
-                if n:
+                if k:
                     break
             out.append((f"<span foreground='{self.colors['dim']}'>{stamp}</span> " if stamp else "") + msg)
-        return "\n".join(out)
+        return out
 
     def preview_id(self):
         p = self.panel
@@ -758,27 +839,82 @@ class Plugin(Base):
         c = (sel.data or {}) if sel is not None else {}
         return c.get("ID") if c.get("kind") == "c" else None
 
+    def selected_pill_line(self):
+        p = self.panel
+        sel = p.sel if p is not None else -1
+        if 0 <= sel < len(p.items):
+            inner = p.items[sel][1].get_child()
+            v = getattr(inner, "_patra", None)
+            if isinstance(v, widgets.PillLine):
+                return v
+        return None
+
     def build_preview(self, row):
-        """The selected container's preview. The same container gives back
-        the same widgets (updated), so a refresh changes nothing on screen
-        but the figures that changed."""
-        c = row.data or {}
-        if c.get("kind") != "c":
-            return ui.vbox(ui.title("Docker"), ui.body("The daemon is stopped. Enter starts it."))
-        d = self.details.get(c["ID"])
-        if d is None or d.key != (c["State"], c["health"]):
-            d = self.details[c["ID"]] = Detail(self, c)
-            while len(self.details) > 4:
-                self.details.popitem(last=False)
-        else:
-            d.update(c)
-        self.details.move_to_end(c["ID"])
-        parent = d.root.get_parent()
-        if parent is not None:
-            parent.remove(d.root)
-        if c["ID"] not in self.logs_text:
-            self.fetch_logs(c["ID"])
-        return d.root
+        """The selected container's live card (the same container gives back
+        the same widgets, updated), or a folded stack's card."""
+        self.adopt()
+        d = row.data or {}
+        kind = d.get("kind")
+        if kind == "start":
+            return ui.vbox(ui.title("Docker"),
+                           ui.notice("Docker isn't running", "patra never starts it by itself and reads nothing "
+                                     "until it runs. Enter starts it (docker.service).", "yellow"), spacing=12)
+        if kind in ("pills", "stopped"):
+            line = self.selected_pill_line() if kind == "pills" else None
+            if kind == "pills":
+                self.pill_col = max(0, min(self.pill_col, len(d["stacks"]) - 1))
+                if line is not None:
+                    line.set_col(self.pill_col)
+            s = d["stacks"][self.pill_col] if kind == "pills" else d["stack"]
+            if self.stack_card is None:
+                self.stack_card = widgets.StackCard(self)
+            card = self.stack_card
+            if card.root.get_parent() is not None:
+                card.root.get_parent().remove(card.root)
+            items = (self.view or {}).get("groups", {}).get(s, [])
+            if kind == "stopped":
+                items = [i for i in items if i.state == "stopped"]
+            card.update(s, items, opened=kind == "stopped")
+            return card.root
+        if kind != "c":
+            return None
+        cid = d["ID"]
+        info = (self.view or {}).get("infos", {}).get(cid[:12])
+        if info is None:
+            info = model.Info(d)
+        key = (cid, d.get("State") == "running")
+        card = self.cards.get(key)
+        if card is None:
+            card = self.cards[key] = widgets.LiveCard(self, info)
+            while len(self.cards) > 4:
+                self.cards.popitem(last=False)
+        self.cards.move_to_end(key)
+        if card.root.get_parent() is not None:
+            card.root.get_parent().remove(card.root)
+        self.fill_card(card, info)
+        if cid not in self.logs_text:
+            self.fetch_logs(cid)
+        return card.root
+
+    def fill_card(self, card, info):
+        hot = (self.view or {}).get("hot") == info.id
+        card.update(info, list(self.hist.get(info.id, ())), self.logs_text.get(info.c["ID"]), time.time(), hot)
+
+    def update_card(self):
+        p = self.panel
+        sel = p.selected_row() if p is not None else None
+        d = (sel.data or {}) if sel is not None else {}
+        if d.get("kind") == "c":
+            card = self.cards.get((d["ID"], d.get("State") == "running"))
+            info = (self.view or {}).get("infos", {}).get(d["ID"][:12])
+            if card is not None and info is not None and card.root.get_parent() is not None:
+                self.fill_card(card, info)
+        elif d.get("kind") in ("pills", "stopped") and self.stack_card is not None:
+            s = d["stacks"][min(self.pill_col, len(d["stacks"]) - 1)] if d["kind"] == "pills" else d["stack"]
+            items = (self.view or {}).get("groups", {}).get(s, [])
+            if d["kind"] == "stopped":
+                items = [i for i in items if i.state == "stopped"]
+            self.stack_card.update(s, items, opened=d["kind"] == "stopped")
 
     def fetch_logs(self, cid):
         """The preview's log lines now (one request), for a container just selected."""
@@ -788,7 +924,7 @@ class Plugin(Base):
         api = self.api
 
         def work():
-            text = engine.logs(cid, 14) if api else None
+            text = engine.logs(cid, 6) if api else None
             return cli_logs(cid) if text is None else text
 
         def got(text):
@@ -796,9 +932,7 @@ class Plugin(Base):
             if isinstance(text, Exception):
                 return
             self.logs_text[cid] = text or ""
-            d = self.details.get(cid)
-            if d is not None:
-                d.update(d.c)
+            self.update_card()
         self.background(work, got)
 
     # ------------------------------------------------------------ actions
@@ -818,6 +952,7 @@ class Plugin(Base):
             self.set_status("" if ok else f"{verb} failed" + (f": {r[1]}" if isinstance(r, tuple) and r[1] else ""),
                             None if ok else "bad")
             self.logs_text.pop(c["ID"], None)
+            self.events_at = 0.0       # the restarts again with the next reading
             self.kick()
         self.background(work, done)
 
@@ -855,6 +990,8 @@ class Plugin(Base):
             return False
         if c.get("kind") == "c":
             self.logs(c)
+        elif c.get("kind") in ("pills", "stopped"):
+            self.v_fold(1, "toggle")
         return False
 
     # ------------------------------------------------------------ vim keys
@@ -865,19 +1002,157 @@ class Plugin(Base):
         """The selected container, or None (with a word why)."""
         row = self.panel.selected_row() if self.panel else None
         c = (row.data or {}) if row is not None else {}
+        if c.get("kind") == "stopped":         # a stack's stopped members as one line: one is that one
+            group = (self.view or {}).get("groups", {}).get(c["stack"], [])
+            dead = [i for i in group if i.state == "stopped"]
+            if len(dead) == 1:
+                return {"kind": "c", **dead[0].c}
+            self.set_status(f"{len(dead)} containers here: za shows them", "bad", clear_after=4)
+            return None
         if c.get("kind") != "c":
-            self.set_status("no container selected", "bad")
+            self.set_status("no container selected", "bad", clear_after=4)
             return None
         return c
 
-    def shown(self, c):
+    def shown(self, i):
         if self.only == "running":
-            return c["State"] == "running"
+            return i.c.get("State") == "running"
         if self.only == "stopped":
-            return c["State"] != "running"
+            return i.c.get("State") != "running"
         if self.only == "trouble":
-            return c["health"] in TROUBLE
+            return i.trouble
         return True
+
+    def v_down(self, n, _a):
+        self.step(max(1, n), 1)
+
+    def v_up(self, n, _a):
+        self.step(max(1, n), -1)
+
+    def step(self, n, d):
+        """j / k: down / up the list, through the two pills of a pill line one by one."""
+        p = self.panel
+        if p is None:
+            return
+        if getattr(p, "searching", False) and p.modal is not None:   # the rows are on their way: then
+            p.modal.deferred.append((Bind("j" if d > 0 else "k", lambda _n, _a: self.step(n, d)), 1))
+            return
+        for _ in range(n):
+            row = p.selected_row()
+            dd = (row.data or {}) if row is not None else {}
+            if dd.get("kind") == "pills":
+                col = self.pill_col + d
+                if 0 <= col < len(dd["stacks"]):
+                    self.pill_col = col
+                    p.update_preview()
+                    continue
+            k = p.sel + d
+            if k < 0 or (k >= len(p.items) and p.built >= len(p.pending_rows)):
+                break
+            if 0 <= k < len(p.items):
+                nd = p.items[k][0].data or {}
+                if nd.get("kind") == "pills":
+                    self.pill_col = 0 if d > 0 else len(nd["stacks"]) - 1
+            p.move(d)
+
+    def v_top(self, n, _a):
+        self.pill_col = 0
+        self.panel.modal.c_top(n, _a)
+
+    def v_bottom(self, n, _a):
+        self.pill_col = 1
+        self.panel.modal.c_bottom(n, _a)
+
+    def pill_clicked(self, pill):
+        p = self.panel
+        line = getattr(pill, "line", None)
+        if p is None or line is None:
+            return
+        self.pill_col = line.pills.index(pill)
+        k = next((k for k, (_r, w) in enumerate(p.items) if w.get_child() is line.root), -1)
+        if k >= 0:
+            if k == p.sel:
+                p.update_preview()
+            else:
+                p.select(k)
+
+    def v_problem(self, n, arg):
+        """]t / [t: the next / previous container that needs you (round the end)."""
+        p = self.panel
+        items = getattr(p, "items", [])
+        probs = [k for k, (r, _w) in enumerate(items) if (r.data or {}).get("tag")]
+        if not probs:
+            self.set_status("nothing needs you", "ok", clear_after=3)
+            return
+        d = -1 if arg.startswith("-") else 1
+        k = p.sel
+        for _ in range(max(1, n)):
+            nxt = [q for q in probs if (q > k if d > 0 else q < k)]
+            k = (nxt[0] if d > 0 else nxt[-1]) if nxt else (probs[0] if d > 0 else probs[-1])
+        p.select(k)
+
+    def v_fold(self, _n, arg):
+        """za / zR / zM: open or fold the selected stack, every stack."""
+        p = self.panel
+        view = self.view
+        if p is None or view is None:
+            return
+        opened = view["opened"]
+        stacks = list(view["groups"])
+        row = p.selected_row()
+        d = (row.data or {}) if row is not None else {}
+        cur = self.item_key(row)
+        if arg == "open":
+            self.overrides = {s: True for s in stacks}
+            self.want = (cur, f"stack:{self.stack_of_item(d)}")
+            self.set_status("every stack open", "ok", clear_after=3)
+        elif arg == "close":
+            self.overrides = {s: False for s in stacks}
+            self.expanded.clear()
+            s = self.stack_of_item(d)
+            self.want = (cur if d.get("tag") else f"pill:{s}", f"pill:{s}")
+            self.set_status("every stack folded", "ok", clear_after=3)
+        else:
+            s = self.stack_of_item(d)
+            if s is None:
+                self.set_status("no stack here", "bad", clear_after=3)
+                return
+            if d.get("kind") == "stopped":
+                self.expanded ^= {s}
+                self.want = (f"s:{s}", f"stack:{s}") if s not in self.expanded else (f"stack:{s}", cur)
+            elif s in opened:
+                self.overrides[s] = False
+                self.expanded.discard(s)
+                self.want = (cur if d.get("tag") else f"pill:{s}", f"pill:{s}")
+            else:
+                if not any(not i.trouble for i in view["groups"].get(s, [])):
+                    self.set_status(f"{s or 'no stack'}: only the ones above", "bad", clear_after=3)
+                    return
+                self.overrides[s] = True
+                self.want = (cur if d.get("tag") else f"stack:{s}", f"stack:{s}")
+        self.refresh()
+
+    def stack_of_item(self, d):
+        kind = d.get("kind")
+        if kind == "pills":
+            return d["stacks"][min(self.pill_col, len(d["stacks"]) - 1)]
+        if kind == "stopped":
+            return d["stack"]
+        if kind == "c":
+            return model.stack_of(d)
+        return None
+
+    def v_port(self, _n, _a):
+        """Space o p: the container's first published port in the browser."""
+        if not (c := self.selected()):
+            return
+        port = model.web_port(c)
+        if port is None:
+            self.set_status("no published port", "bad", clear_after=3)
+            return
+        url = f"http://localhost:{port}"
+        util.spawn(["xdg-open", url])
+        self.set_status(f"opened {url}", "ok", clear_after=3)
 
     def v_logs(self, _n, _a):
         if (c := self.selected()):
@@ -889,7 +1164,7 @@ class Plugin(Base):
 
     def v_toggle(self, _n, _a):
         if (c := self.selected()):
-            self.do(c, "stop" if c["State"] == "running" else "start")
+            self.do(c, "stop" if c["State"] in ("running", "restarting") else "start")
 
     def v_restart(self, _n, _a):
         if (c := self.selected()):
@@ -909,20 +1184,16 @@ class Plugin(Base):
         util.copy(text)
         self.set_status(f"copied {text[:40]}", "ok")
 
-    def keep_selection(self):
-        """The selected container stays selected through the next rebuild."""
-        c = self.panel.selected_row() if self.panel else None
-        if c is not None and (c.data or {}).get("kind") == "c":
-            self.want = c.data["ID"]
-
     def v_only(self, _n, what):
         self.keep_selection()
         self.only = "" if what == self.only else what
         self.set_status(f"only {self.only}" if self.only else "every container", "ok")
+        self.set_toptag()
         self.refresh()
 
     def v_sort(self, _n, what):
         self.keep_selection()
         self.sort_by = "" if what == self.sort_by else what
         self.set_status(f"sorted by {self.sort_by}" if self.sort_by else "the usual order", "ok")
+        self.set_toptag()
         self.refresh()

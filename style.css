@@ -1,9 +1,117 @@
-/* patra: the sparklines on each row and the summary strip */
-.plugin-patra .patra-spark-name { color: @overlay1; font-size: 11px; font-weight: 700; min-width: 30px;
+/* patra, design A: a triage strip, folding stacks, a live card. Sizes follow the
+   mockup (~/Documents/mockups/patra, A) at the panel's real size. Colour only where it
+   means something: red broken, yellow restarting, green fine, grey stopped, peach a
+   container that stands out. */
+.plugin-patra .t-sub0 { color: @subtext0; }
+.plugin-patra .t-sub1 { color: @subtext1; }
+.plugin-patra .patra-num, .plugin-patra .patra-val, .plugin-patra .patra-big { font-feature-settings: "tnum"; }
+
+/* the top bar's quiet tag ("trouble first", "by cpu") */
+.plugin-patra .patra-toptag { font-size: 14px; color: @overlay1; padding: 3px 12px; border-radius: 999px;
+  background: alpha(white, 0.05); margin-right: 2px; }
+
+/* ---- the strip: four tiles ---- */
+.plugin-patra .strip-holder { padding: 12px 15px 7px 15px; }
+.plugin-patra .patra-fig { border-radius: 24px; background: alpha(white, 0.05); padding: 10px 15px;
+  border: 1px solid transparent; }
+.plugin-patra .patra-fig-need { min-width: 155px; }
+.plugin-patra .patra-fig-need.bad { background: alpha(@red, 0.07); border-color: alpha(@red, 0.4); }
+.plugin-patra .patra-fig-small { min-width: 88px; }
+.plugin-patra .patra-fig-total { padding: 10px 15px; }
+.plugin-patra .patra-big { font-family: "JetBrainsMono Nerd Font"; font-size: 27px; font-weight: 600;
+  letter-spacing: -0.5px; }
+.plugin-patra .patra-tile-word { font-size: 15px; font-weight: 600; }
+.plugin-patra .patra-need-word { font-size: 15.5px; font-weight: 700; }
+.plugin-patra .patra-tile-sub { font-size: 14px; color: @subtext0; }
+.plugin-patra .patra-lbl { font-family: "JetBrainsMono Nerd Font"; font-size: 12px; font-weight: 700;
+  color: @overlay0; letter-spacing: 0.5px; }
+.plugin-patra .patra-val { font-family: "JetBrainsMono Nerd Font"; font-size: 14.5px; color: @subtext1; }
+.plugin-patra .patra-val.t-peach { color: @peach; }
+
+/* ---- the list ---- */
+.plugin-patra list.list { padding: 0 10px 6px 10px; }
+.plugin-patra .list row { margin: 0; border-radius: 20px; }
+.plugin-patra .list row.section-row { margin-top: 0; }
+.plugin-patra .patra-row { min-height: 44px; padding: 0 12px; }
+.plugin-patra .patra-row.dim, .plugin-patra .patra-stopped.dim { opacity: 0.55; }
+.plugin-patra .patra-tile { min-width: 32px; min-height: 32px; border-radius: 999px; font-size: 16px;
   font-family: "JetBrainsMono Nerd Font"; }
-.plugin-patra .patra-spark-val { font-family: "JetBrainsMono Nerd Font"; font-size: 12px; color: @subtext1;
-  min-width: 46px; }
-.plugin-patra .patra-strip { padding: 2px 4px; }
-.plugin-patra .patra-strip-note { color: @red; font-size: 12px; }
-/* figures that change every reading: digits of one width, so nothing beside them moves */
-.plugin-patra .patra-num, .plugin-patra .patra-spark-val { font-feature-settings: "tnum"; }
+.plugin-patra .patra-tile-small { min-width: 27px; min-height: 27px; border-radius: 999px; font-size: 13.5px;
+  font-family: "JetBrainsMono Nerd Font"; }
+.plugin-patra .patra-name { font-weight: 600; font-size: 17px; color: @text; }
+.plugin-patra .patra-sub { font-size: 15px; color: @subtext0; }
+.plugin-patra .patra-tag { font-size: 12.5px; font-weight: 600; padding: 0 9px; border-radius: 999px;
+  background: alpha(white, 0.08); color: @subtext0; border: 1px solid alpha(white, 0.1); }
+.plugin-patra .patra-chip { font-size: 14px; font-weight: 600; padding: 1px 11px; border-radius: 999px;
+  border: 1px solid alpha(currentColor, 0.3); font-family: "Adwaita Sans", "JetBrainsMono Nerd Font"; }
+.plugin-patra .patra-chip-icon { font-family: "JetBrainsMono Nerd Font"; font-size: 14px; }
+.plugin-patra .patra-port { font-family: "JetBrainsMono Nerd Font"; font-size: 13.5px; color: @subtext1;
+  background: alpha(white, 0.06); border-radius: 999px; padding: 1px 10px; }
+.plugin-patra .patra-bar-gray { color: @subtext0; }
+.plugin-patra .patra-bar-red { color: @red; }
+.plugin-patra .patra-bar-yellow { color: @yellow; }
+.plugin-patra .t-white { color: @subtext1; }
+
+/* headings: Needs you, a stack's header, Folded */
+.plugin-patra .patra-sec { min-height: 28px; padding: 5px 12px 1px 12px; }
+.plugin-patra .patra-k-needs { padding-top: 2px; }
+.plugin-patra .patra-sec-title { font-size: 15px; font-weight: 600; color: @subtext0; }
+.plugin-patra .patra-sec-title.t-red { color: @red; }
+.plugin-patra .patra-sec-count { font-family: "JetBrainsMono Nerd Font"; font-size: 13px; color: @overlay0; }
+.plugin-patra .patra-sec-note { font-size: 14.5px; color: @overlay1; font-weight: 500; }
+.plugin-patra .patra-stack-name { font-size: 15px; font-weight: 600; color: @text; }
+.plugin-patra .patra-ok { font-size: 15px; font-weight: 500; }
+.plugin-patra .patra-cap { font-family: "JetBrainsMono Nerd Font"; color: @subtext1; background: alpha(white, 0.08);
+  font-size: 13px; font-weight: 500; padding: 0 6px; border-radius: 8px; }
+.plugin-patra .patra-dot { min-width: 9px; min-height: 9px; border-radius: 999px; }
+.plugin-patra .d-green { background: @green; } .plugin-patra .d-red { background: @red; }
+.plugin-patra .d-yellow { background: @yellow; } .plugin-patra .d-gray { background: alpha(white, 0.22); }
+.plugin-patra .d-peach { background: @peach; }
+
+/* an opened stack's stopped members */
+.plugin-patra .patra-stopped { min-height: 35px; padding: 0 12px; }
+
+/* folded stacks: pills, two to a line; the list row itself doesn't light up, the pill does */
+.plugin-patra .list row.patra-pillrow, .plugin-patra .list row.patra-pillrow:selected,
+.plugin-patra .list row.patra-pillrow:hover { background: none; box-shadow: none; }
+.plugin-patra .patra-pills { padding: 0 2px 7px 2px; }
+.plugin-patra .patra-pill { min-height: 37px; border-radius: 999px; background: alpha(white, 0.045);
+  padding: 0 15px 0 12px; }
+.plugin-patra .patra-pill:hover { background: alpha(white, 0.07); }
+.plugin-patra .list row:selected .patra-pill.sel { background: alpha(@accent, 0.15);
+  box-shadow: inset 0 0 0 1px alpha(@accent, 0.22), inset 0 1px 0 alpha(white, 0.14); }
+.plugin-patra .patra-pill.dim { opacity: 0.6; }
+.plugin-patra .patra-chevron { font-family: "JetBrainsMono Nerd Font"; color: @overlay1; font-size: 15px; }
+.plugin-patra .patra-pill-name { font-size: 15.5px; font-weight: 600; color: @text; }
+.plugin-patra .patra-pill-count { font-size: 14.5px; color: @subtext0; }
+.plugin-patra .patra-pill-count.t-red { color: @red; } .plugin-patra .patra-pill-count.t-green { color: @green; }
+.plugin-patra .patra-pill-count.t-gray { color: @overlay1; }
+
+/* ---- the live card ---- */
+.plugin-patra .preview-inner { padding: 17px 20px; }
+.plugin-patra .patra-ptitle { font-size: 20px; font-weight: 700; color: @text; }
+.plugin-patra .patra-pmeta { font-size: 15px; color: @overlay1; }
+.plugin-patra .patra-state-chip { padding: 1px 10px 1px 8px; }
+.plugin-patra .patra-notice { border-radius: 22px; padding: 10px 15px; border: 1px solid alpha(white, 0.1); }
+.plugin-patra .patra-notice.n-red { border-color: alpha(@red, 0.45); background: alpha(@red, 0.07); }
+.plugin-patra .patra-notice.n-yellow { border-color: alpha(@yellow, 0.45); background: alpha(@yellow, 0.06); }
+.plugin-patra .patra-notice-title { font-weight: 700; font-size: 15.5px; }
+.plugin-patra .patra-notice.n-red .patra-notice-title { color: @red; }
+.plugin-patra .patra-notice.n-yellow .patra-notice-title { color: @yellow; }
+.plugin-patra .patra-notice-text { font-size: 15px; color: @subtext0; }
+.plugin-patra .patra-soft { border-radius: 25px; background: alpha(white, 0.05); padding: 12px 15px 10px 15px; }
+.plugin-patra .patra-big-card { font-size: 30px; }
+.plugin-patra .patra-unit { font-family: "JetBrainsMono Nerd Font"; font-size: 13.5px; color: @overlay1; }
+.plugin-patra .patra-port-big { font-size: 14px; padding: 2px 11px; }
+.plugin-patra .patra-chart-time { font-size: 13px; color: @overlay1; }
+.plugin-patra .patra-chart-empty { font-size: 13px; color: @overlay0; }
+.plugin-patra .patra-logs { font-family: "JetBrainsMono Nerd Font"; background: alpha(@crust, 0.45);
+  border-radius: 20px; padding: 10px 14px; }
+.plugin-patra .patra-log { font-family: "JetBrainsMono Nerd Font"; font-size: 13.5px; color: @subtext0;
+  margin: 1px 0; }
+.plugin-patra button.btn.patra-btn { padding: 6px 12px; font-size: 15px; }
+.plugin-patra button.btn.patra-btn .keycap { font-size: 13px; padding: 0 6px; }
+.plugin-patra .patra-btns { margin-top: 0; }
+.plugin-patra .patra-mini-icon { font-family: "JetBrainsMono Nerd Font"; font-size: 15px; }
+.plugin-patra .patra-mini-name { font-size: 15px; color: @text; }
+.plugin-patra .patra-mini-state { font-size: 14px; }

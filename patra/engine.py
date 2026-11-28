@@ -11,9 +11,11 @@ DOCKER_HOST (unix://...) points it at another socket.
 import http.client
 import json
 import os
+import re
 import socket
 import time
 import urllib.parse
+from datetime import datetime
 
 SOCKET = "/var/run/docker.sock"
 
@@ -249,6 +251,48 @@ def restarts(minutes=10, session=None):
         if cid:
             n[cid] = n.get(cid, 0) + 1
     return n
+
+
+def _when(text):
+    """Docker's RFC 3339 time ("2026-11-28T14:34:02.123456789Z") as unix time, or None (never set: year 1)."""
+    if not text or text.startswith("0001-"):
+        return None
+    m = re.match(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(\.\d+)?(Z|[+-]\d\d:\d\d)?", text)
+    if not m:
+        return None
+    try:
+        tz = m.group(3) or "Z"
+        t = datetime.fromisoformat(m.group(1) + ("+00:00" if tz == "Z" else tz))
+    except ValueError:
+        return None
+    return t.timestamp() + float(m.group(2) or 0)
+
+
+def facts(j):
+    """What patra keeps of an inspect answer (/containers/ID/json): why it
+    stopped (exit code, OOMKilled, error, when), its health checks, its
+    restarts and memory limit, its image."""
+    if not isinstance(j, dict):
+        return None
+    st = j.get("State") or {}
+    h = st.get("Health") or {}
+    cfg = j.get("Config") or {}
+    hc = cfg.get("Healthcheck") or {}
+    test = hc.get("Test") or []
+    return {"exit": st.get("ExitCode"), "oom": bool(st.get("OOMKilled")), "error": st.get("Error") or "",
+            "finished": _when(st.get("FinishedAt")), "started": _when(st.get("StartedAt")),
+            "restarts": j.get("RestartCount") or 0,
+            "health": {"status": h.get("Status") or "", "streak": h.get("FailingStreak") or 0,
+                       "outputs": [(e.get("Output") or "").strip() for e in (h.get("Log") or [])[-3:]],
+                       "test": " ".join(test[1:]) if isinstance(test, list) else str(test)} if h or test else {},
+            "mem_limit": (j.get("HostConfig") or {}).get("Memory") or 0,
+            "image": cfg.get("Image") or ""}
+
+
+def inspect(cid, session=None):
+    """facts() of one container, or None."""
+    path = f"/containers/{urllib.parse.quote(cid)}/json"
+    return facts(session.get(path) if session else get(path))
 
 
 # ------------------------------------------------------------------ logs, actions
