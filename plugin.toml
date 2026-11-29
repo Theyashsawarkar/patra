@@ -1,7 +1,7 @@
 name = "patra"
 title = "Docker"
 description = "Docker containers, triage first: what needs you and why, stacks that fold, a live card; restart, stop, start, shell, logs."
-version = "0.4.1"
+version = "0.5.0"
 vyom = "0.7.0"
 icon = ""
 color = "blue"

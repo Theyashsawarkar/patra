@@ -2,7 +2,7 @@
 
 Newest first. Releases are tags (`vX.Y.Z`).
 
-## Unreleased
+## v0.5.0 -- 2026-11-29
 
 - **A new look, triage first** (design A of the redesign). A strip of four tiles over the list: how many need you and in which stacks, how many run (in how many stacks), how many are stopped, the total CPU (a line) and memory against the machine's (from /proc/meminfo).
 - **"Needs you" says why.** The containers that need you come first, worst first (dead, then crash-looping, then unhealthy), each with its stack and a one-line reason ("exit 137 · out of memory (512M) · 6 min ago", "crash loop · 5× in 10 min · exit 1", "health check failing · 503 ×3") and the exit code or restarts as a chip. The reasons come from Docker's inspect (`State.ExitCode`, `OOMKilled`, `Health.Log`, `RestartCount`, `FinishedAt`), read only for the containers that need it, cached until their state changes (an unhealthy one's checks again every 15 s while open). A container that died three times or more in ten minutes is a crash loop even while it's up. Restarting is yellow now (it was red).
