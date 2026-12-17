@@ -172,10 +172,10 @@ Each tool is its own repository, so you install only the ones you want:
 | [bhava](https://github.com/Theyashsawarkar/bhava) | भाव, feeling, emotion | The emoji picker |
 | [tarang](https://github.com/Theyashsawarkar/tarang) | तरंग, wave | Wi‑Fi and the hotspot |
 | [setu](https://github.com/Theyashsawarkar/setu) | सेतु, bridge | Bluetooth |
-| [doot](https://github.com/Theyashsawarkar/doot) | दूत, messenger | Your phone, through KDE Connect |
+| [doot](https://github.com/Theyashsawarkar/doot) | दूत, messenger | Your phone, through KDE Connect (retired from Vayu: [ekatva](https://ekatva.theyashsawarkar.dev/) does this now)
 | [patra](https://github.com/Theyashsawarkar/patra) (this one) | पात्र, vessel | Docker containers |
 | [akashvani](https://github.com/Theyashsawarkar/akashvani) | आकाशवाणी, voice from the sky | Notifications |
-| [raga](https://github.com/Theyashsawarkar/raga) | राग, melody | YouTube music and video |
+| [raga](https://github.com/Theyashsawarkar/raga) | राग, melody | YouTube music and video (retired from Vayu: [nāda](https://nada.theyashsawarkar.dev/) and [drishya](https://drishya.theyashsawarkar.dev/) play YouTube now)
 | [mudra](https://github.com/Theyashsawarkar/mudra) | मुद्रा, gesture | Keybinding search |
 | [urja](https://github.com/Theyashsawarkar/urja) | ऊर्जा, energy | The battery at a glance |
 | [vishram](https://github.com/Theyashsawarkar/vishram) | विश्राम, rest | The power menu |
