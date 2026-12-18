@@ -28,3 +28,38 @@ icon = "layers"
 title = "A live card"
 text = "The container you're on, with its numbers moving."
 icon = "live"
+
+# the tour on the home page (made by ~/dotfiles/tour: make.sh patra /home/yash/.cache/vayu-tours/wt-pub/patra); times in seconds
+[tour]
+len = 34
+label = "A 34 second tour of patra: containers, trouble first, why it needs you, restart with one key, stacks that fold"
+
+[[tour.chapters]]
+t = 0
+name = "patra"
+keys = []
+
+[[tour.chapters]]
+t = 6.0
+name = "Containers, trouble first"
+keys = ["Super", "Shift", "D"]
+
+[[tour.chapters]]
+t = 10.8
+name = "Why it needs you"
+keys = ["j", "k"]
+
+[[tour.chapters]]
+t = 17.2
+name = "Restart with one key"
+keys = ["R"]
+
+[[tour.chapters]]
+t = 21.0
+name = "Stacks that fold"
+keys = ["z", "M"]
+
+[[tour.chapters]]
+t = 30.0
+name = "Install"
+keys = []
